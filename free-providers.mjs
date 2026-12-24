@@ -21,6 +21,8 @@ const SOURCES = [
   ['experiential', 'https://api.experientiallabs.ai/v1/', 'EXPLABS_API_KEY'],
   ['literouter', 'https://api.literouter.com/v1/', 'LITEROUTER_API_KEY'],
   ['unorouter', 'https://api.unorouter.com/v1/', 'UNOROUTER_API_KEY'],
+  ['openference', 'https://api.openference.com/v1/', 'OPENFERENCE_API_KEY'],
+  ['uncensoredlabs', 'https://uncensoredlabs.dev/v1/', 'UNCENSOREDLABS_API_KEY'],
 ];
 const CATALOG_TTL = 60_000;
 
@@ -30,6 +32,11 @@ function isFree(source, entry) {
   if (source === 'inferaft') return entry?.id === 'deepseek-v4.1-flash' && Date.now() < Date.parse('2027-03-31T00:00:00Z');
   if (source === 'apinex') return typeof entry?.id === 'string' && /^free\/[a-zA-Z0-9_./:-]{1,150}$/.test(entry.id) && !/(embed|rerank|audio|image|speech|decision|jev)/i.test(entry.id);
   if (typeof entry?.id !== 'string' || !/^[a-zA-Z0-9_./:-]{1,180}$/.test(entry.id) || isQwenModel(entry.id)) return false;
+  if (source === 'pollinations') return !/(embed|rerank|audio|image|speech|video)/i.test(entry.id);
+  if (source === 'openference') return entry.is_free === true && Number(entry.pricing?.prompt) === 0 && Number(entry.pricing?.completion) === 0 &&
+    entry.pricing?.prompt != null && entry.pricing?.completion != null && (!entry.free_until || Date.parse(entry.free_until) > Date.now());
+  if (source === 'uncensoredlabs') return entry.status === 'available' &&
+    (entry.free_tier != null || (Number(entry.pricing?.input_nano_per_million) === 0 && Number(entry.pricing?.output_nano_per_million) === 0));
   if (source === 'requesty') return entry.input_price === 0 && entry.output_price === 0 && !/(embed|rerank|audio|image|speech)/i.test(entry.id);
   if (source === 'openrouter') return entry.id.endsWith(':free') && Number(entry.pricing?.prompt) === 0 && Number(entry.pricing?.completion) === 0 && entry.pricing?.prompt != null && entry.pricing?.completion != null && entry.architecture?.output_modalities?.includes('text');
   if (source === 'dahl') return DAHL_MODELS.has(entry.id);
@@ -72,11 +79,23 @@ function isFree(source, entry) {
 }
 
 export function createFreeProviders(env) {
-  return SOURCES.flatMap(([id, base, variable]) => {
+  const providers = SOURCES.flatMap(([id, base, variable]) => {
     const keys = [env[variable]?.trim(), env[variable + '_BACKUP']?.trim(), env[variable + '_BACKUP_2']?.trim()];
     return keys.flatMap((key, index) => key && !keys.slice(0, index).includes(key)
       ? [{ id, url: new URL(base), key, slot: index === 0 ? 'primary' : index === 1 ? 'backup' : 'backup_2', testing: true, results: new Map() }] : []);
   });
+  const pollinationsUrl = env.POLLINATIONS_BASE_URL === undefined ? 'https://text.pollinations.ai/openai/' : env.POLLINATIONS_BASE_URL.trim();
+  if (env.POLLINATIONS_ENABLED !== 'false' && pollinationsUrl) {
+    providers.push({
+      id: 'pollinations',
+      url: new URL(pollinationsUrl.endsWith('/') ? pollinationsUrl : pollinationsUrl + '/'),
+      key: env.POLLINATIONS_API_KEY?.trim() || '',
+      slot: 'primary',
+      testing: true,
+      results: new Map(),
+    });
+  }
+  return providers;
 }
 
 // Dahl keys spend only tokens explicitly allocated to them. Never buy or
@@ -105,7 +124,7 @@ async function freeCatalog(provider) {
     }
     if (provider.id === 'dahl') await checkDahlBalance(provider);
     const response = await fetch(new URL('models', provider.url), {
-      headers: { authorization: 'Bearer ' + provider.key },
+      headers: provider.key ? { authorization: 'Bearer ' + provider.key } : {},
       redirect: 'error', signal: AbortSignal.timeout(15_000),
     });
     if (!response.ok) {
@@ -188,7 +207,7 @@ async function probe(provider, model, stream, matchesModel) {
     const signal = AbortSignal.timeout(35_000);
     const response = await fetch(new URL('chat/completions', provider.url), {
       method: 'POST', redirect: 'error', signal,
-      headers: { authorization: 'Bearer ' + provider.key, ...(provider.id === 'ryna' ? { 'x-bf-vk': provider.key } : {}), 'content-type': 'application/json',
+      headers: { ...(provider.key ? { authorization: 'Bearer ' + provider.key } : {}), ...(provider.id === 'ryna' ? { 'x-bf-vk': provider.key } : {}), 'content-type': 'application/json',
         accept: stream ? 'text/event-stream' : 'application/json' },
       body: JSON.stringify({
         model, stream, ...(['freemodel', 'unorouter'].includes(provider.id) ? { max_completion_tokens: 1024 } : { max_tokens: 1024 }),
@@ -199,6 +218,9 @@ async function probe(provider, model, stream, matchesModel) {
       if (provider.id === 'unorouter' && response.status === 403) {
         const details = await response.json().catch(() => null);
         if (details?.error?.code === 'consent_required') return 'consent_required';
+      } else if (provider.id === 'openference' && (response.status === 400 || response.status === 402)) {
+        const details = await response.json().catch(() => null);
+        if (details?.error?.code === 'free_model_requires_credits') return 'free_model_requires_credits';
       } else {
         await response.body?.cancel();
       }
@@ -225,7 +247,7 @@ async function probe(provider, model, stream, matchesModel) {
       for (const line of lines) {
         if (!line.startsWith('data:')) continue;
         const payload = line.slice(5).trim();
-        if (payload === '[DONE]') { finished = true; continue; }
+        if (payload === '[DONE]') { finished = true; break; }
         const event = JSON.parse(payload);
         if (event.error || (event.model && !matchesModel(event.model))) return 'invalid_stream';
         if (event.model) identified = true;
@@ -233,7 +255,9 @@ async function probe(provider, model, stream, matchesModel) {
         if (typeof choice?.delta?.content === 'string') reply += choice.delta.content;
         if (choice?.finish_reason === 'stop') finished = true;
       }
+      if (finished) break;
     }
+    if (finished) await response.body?.cancel().catch(() => {});
     return identified && finished && replyIsValid(reply) ? 'ok' : 'invalid_stream';
   } catch (error) {
     return error.name === 'TimeoutError' || error.name === 'AbortError' ? 'timeout' : 'provider_error';
@@ -250,7 +274,7 @@ export async function verifyFreeProvider(provider) {
       if (isVerified(provider, model)) return false;
       // A denied or exhausted model is not fixed by hammering the upstream.
       // Check again periodically, but less frequently than transient failures.
-      const permanent = ['http_401', 'http_402', 'http_403', 'consent_required'];
+      const permanent = ['http_401', 'http_402', 'http_403', 'consent_required', 'free_model_requires_credits'];
       if ([result?.plain, result?.stream].some(code => permanent.includes(code))) {
         return Date.now() - (result.checkedAt ?? 0) >= 60 * 60_000;
       }
@@ -261,7 +285,7 @@ export async function verifyFreeProvider(provider) {
       models.sort((a, b) => Number(priority.includes(b)) - Number(priority.includes(a)));
     }
     let next = 0;
-    await Promise.all(Array.from({ length: Math.min(['apinex', 'rerouter', 'literouter', 'openrouter'].includes(provider.id) ? 1 : 2, models.length) }, async () => {
+    await Promise.all(Array.from({ length: Math.min(['apinex', 'rerouter', 'literouter', 'openrouter', 'pollinations'].includes(provider.id) ? 1 : 2, models.length) }, async () => {
       while (next < models.length) {
         const model = models[next++];
         let servedModel;
@@ -270,8 +294,8 @@ export async function verifyFreeProvider(provider) {
           if (provider.id === 'rerouter' && model === 'rerouter-auto:free') {
             return typeof value === 'string' && /^[a-zA-Z0-9_./:-]{1,180}$/.test(value);
           }
-          if (provider.id !== 'freeai') return sameModel(provider, model, value);
-          // Free.ai returns its backing model ID rather than the route in the catalog.
+          if (provider.id !== 'freeai' && provider.id !== 'pollinations') return sameModel(provider, model, value);
+          // Free.ai and Pollinations return their backing model ID rather than the route in the catalog.
           if (typeof value !== 'string' || !/^[a-zA-Z0-9_./:-]{1,180}$/.test(value)) return false;
           servedModel ??= value;
           return servedModel === value;
@@ -281,8 +305,8 @@ export async function verifyFreeProvider(provider) {
         if (plain !== 'ok') {
           plain = await probe(provider, upstream, false, matchesModel);
           provider.results.set(model, { plain, stream: 'not_tested', checkedAt: Date.now() });
-          if (plain === 'ok' && ['unorouter', 'literouter'].includes(provider.id)) {
-            await delay(provider.id === 'literouter' ? 8_000 : 63_000, undefined, { ref: false });
+          if (plain === 'ok' && ['unorouter', 'literouter', 'pollinations'].includes(provider.id)) {
+            await delay(provider.id === 'pollinations' ? 6_000 : provider.id === 'literouter' ? 8_000 : 63_000, undefined, { ref: false });
           }
         }
         const stream = plain === 'ok' ? await probe(provider, upstream, true, matchesModel) : 'not_tested';
@@ -305,7 +329,7 @@ function isVerified(provider, model) {
 }
 
 function publicId(provider, model) {
-  if (['inferaft', 'apinex'].includes(provider.id)) return provider.id + '/' + cleanId(model);
+  if (['inferaft', 'apinex', 'openference', 'uncensoredlabs', 'pollinations'].includes(provider.id)) return provider.id + '/' + cleanId(model);
   if (provider.id === 'dahl') return 'dahl/' + model;
   if (provider.id === 'freeai') return 'freeai/' + model;
   if (['pirouter', 'rerouter', 'experiential', ...NEW_SOURCES].includes(provider.id)) return modelIdentity(provider, model);
