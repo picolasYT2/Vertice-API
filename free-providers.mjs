@@ -21,7 +21,6 @@ const SOURCES = [
   ['experiential', 'https://api.experientiallabs.ai/v1/', 'EXPLABS_API_KEY'],
   ['literouter', 'https://api.literouter.com/v1/', 'LITEROUTER_API_KEY'],
   ['unorouter', 'https://api.unorouter.com/v1/', 'UNOROUTER_API_KEY'],
-  ['openference', 'https://api.openference.com/v1/', 'OPENFERENCE_API_KEY'],
   ['uncensoredlabs', 'https://uncensoredlabs.dev/v1/', 'UNCENSOREDLABS_API_KEY'],
 ];
 const CATALOG_TTL = 60_000;
@@ -33,8 +32,6 @@ function isFree(source, entry) {
   if (source === 'apinex') return typeof entry?.id === 'string' && /^free\/[a-zA-Z0-9_./:-]{1,150}$/.test(entry.id) && !/(embed|rerank|audio|image|speech|decision|jev)/i.test(entry.id);
   if (typeof entry?.id !== 'string' || !/^[a-zA-Z0-9_./:-]{1,180}$/.test(entry.id) || isQwenModel(entry.id)) return false;
   if (source === 'pollinations') return !/(embed|rerank|audio|image|speech|video)/i.test(entry.id);
-  if (source === 'openference') return entry.is_free === true && Number(entry.pricing?.prompt) === 0 && Number(entry.pricing?.completion) === 0 &&
-    entry.pricing?.prompt != null && entry.pricing?.completion != null && (!entry.free_until || Date.parse(entry.free_until) > Date.now());
   if (source === 'uncensoredlabs') return entry.status === 'available' &&
     (entry.free_tier != null || (Number(entry.pricing?.input_nano_per_million) === 0 && Number(entry.pricing?.output_nano_per_million) === 0));
   if (source === 'requesty') return entry.input_price === 0 && entry.output_price === 0 && !/(embed|rerank|audio|image|speech)/i.test(entry.id);
@@ -218,9 +215,6 @@ async function probe(provider, model, stream, matchesModel) {
       if (provider.id === 'unorouter' && response.status === 403) {
         const details = await response.json().catch(() => null);
         if (details?.error?.code === 'consent_required') return 'consent_required';
-      } else if (provider.id === 'openference' && (response.status === 400 || response.status === 402)) {
-        const details = await response.json().catch(() => null);
-        if (details?.error?.code === 'free_model_requires_credits') return 'free_model_requires_credits';
       } else {
         await response.body?.cancel();
       }
@@ -274,7 +268,7 @@ export async function verifyFreeProvider(provider) {
       if (isVerified(provider, model)) return false;
       // A denied or exhausted model is not fixed by hammering the upstream.
       // Check again periodically, but less frequently than transient failures.
-      const permanent = ['http_401', 'http_402', 'http_403', 'consent_required', 'free_model_requires_credits'];
+      const permanent = ['http_401', 'http_402', 'http_403', 'consent_required'];
       if ([result?.plain, result?.stream].some(code => permanent.includes(code))) {
         return Date.now() - (result.checkedAt ?? 0) >= 60 * 60_000;
       }
@@ -329,7 +323,7 @@ function isVerified(provider, model) {
 }
 
 function publicId(provider, model) {
-  if (['inferaft', 'apinex', 'openference', 'uncensoredlabs', 'pollinations'].includes(provider.id)) return provider.id + '/' + cleanId(model);
+  if (['inferaft', 'apinex', 'uncensoredlabs', 'pollinations'].includes(provider.id)) return provider.id + '/' + cleanId(model);
   if (provider.id === 'dahl') return 'dahl/' + model;
   if (provider.id === 'freeai') return 'freeai/' + model;
   if (['pirouter', 'rerouter', 'experiential', ...NEW_SOURCES].includes(provider.id)) return modelIdentity(provider, model);
