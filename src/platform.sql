@@ -43,3 +43,6 @@ CREATE TABLE IF NOT EXISTS vertice_v2.endpoint_settings (
  endpoint text PRIMARY KEY, enabled boolean NOT NULL DEFAULT true,
  cost bigint NOT NULL CHECK(cost>=0 AND cost<=10000)
 );
+CREATE TABLE IF NOT EXISTS vertice_v2.login_attempts (
+ identity_hash text PRIMARY KEY, attempts integer NOT NULL, reset_at bigint NOT NULL
+);

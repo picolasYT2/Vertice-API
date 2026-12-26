@@ -46,6 +46,7 @@ impl Platform {
     for r in rows {let _=settle(&worker,&r.get::<String,_>("id"),false,503).await;}
    }
    let _=sqlx::query("DELETE FROM vertice_v2.sessions WHERE expires_at < $1").bind(now()).execute(&worker.db).await;
+   let _=sqlx::query("DELETE FROM vertice_v2.login_attempts WHERE reset_at < $1").bind(now()).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.errors WHERE occurred_at < $1").bind(now()-30*DAY).execute(&worker.db).await;
   }});
   Ok(p)
@@ -123,11 +124,14 @@ async fn register(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<Auth>)-
  session(&p,&uid).await
 }
 async fn login(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<Auth>)->Result<Response>{
- csrf(&p,&h)?; if b.password.len()>256{return Err(unauthorized())}
+ csrf(&p,&h)?; if b.password.len()>256||b.email.len()>254{return Err(unauthorized())}
+ let email=b.email.trim().to_lowercase();let email_hash=hash(&email);
+ let attempts:i32=sqlx::query_scalar("INSERT INTO vertice_v2.login_attempts VALUES($1,1,$2) ON CONFLICT(identity_hash) DO UPDATE SET attempts=CASE WHEN vertice_v2.login_attempts.reset_at<=$3 THEN 1 ELSE LEAST(vertice_v2.login_attempts.attempts+1,100) END, reset_at=CASE WHEN vertice_v2.login_attempts.reset_at<=$3 THEN EXCLUDED.reset_at ELSE vertice_v2.login_attempts.reset_at END RETURNING attempts").bind(&email_hash).bind(now()+900).bind(now()).fetch_one(&p.db).await.map_err(db_err)?;
+ if attempts>10{return Err(err(429,"login_protection","Too many login attempts. Try again later."))}
  let row=sqlx::query("SELECT id,password_hash FROM vertice_v2.users WHERE email=$1 AND NOT blocked").bind(b.email.trim().to_lowercase()).fetch_optional(&p.db).await.map_err(db_err)?.ok_or_else(unauthorized)?;
  let uid:String=row.get("id");let saved:Option<String>=row.get("password_hash");let permit=p.auth_queue.clone().try_acquire_owned().map_err(|_|err(503,"busy","Try again shortly."))?;
  let valid=tokio::task::spawn_blocking(move||{let _permit=permit;saved.and_then(|s|PasswordHash::new(&s).ok().map(|v|Argon2::default().verify_password(b.password.as_bytes(),&v).is_ok())).unwrap_or(false)}).await.unwrap_or(false);
- if !valid{return Err(unauthorized())} session(&p,&uid).await
+ if !valid{return Err(unauthorized())} sqlx::query("DELETE FROM vertice_v2.login_attempts WHERE identity_hash=$1").bind(email_hash).execute(&p.db).await.map_err(db_err)?;session(&p,&uid).await
 }
 async fn logout(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Response>{
  csrf(&p,&h)?;if let Some(t)=cookie(&h,"vrt_session"){sqlx::query("DELETE FROM vertice_v2.sessions WHERE hash=$1").bind(hash(&t)).execute(&p.db).await.map_err(db_err)?;}
@@ -151,7 +155,7 @@ async fn me(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
  let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM vertice_v2.users WHERE referred_by=$1 AND rewarded").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
  tx.commit().await.map_err(db_err)?;
  let email:String=r.get("email");let verified:bool=r.get("verified");
- Ok(Json(json!({"id":uid,"name":r.get::<String,_>("name"),"email":email,"verified":verified,"admin":verified&&!p.owner.is_empty()&&email==p.owner,"premium":b.premium,"premium_until":r.get::<i64,_>("premium_until"),"daily":b.daily,"bank":b.bank,"bonus":bonus,"next_reset":if b.cycle==0{0}else{b.cycle+DAY},"referrals":count,"paypal_configured":paypal_configured(),"google_configured":google_configured(),"ad_url":if b.premium{None}else{env("VERTICE_ADSTERRA_IFRAME_URL").filter(|u|u.starts_with("https://"))}})))
+ Ok(Json(json!({"id":uid,"name":r.get::<String,_>("name"),"email":email,"verified":verified,"admin":verified&&!p.owner.is_empty()&&email==p.owner,"premium":b.premium,"premium_until":r.get::<i64,_>("premium_until"),"daily":b.daily,"bank":b.bank,"bonus":bonus,"next_reset":if b.cycle==0{0}else{b.cycle+DAY},"referrals":count,"paypal_configured":paypal_configured(),"google_configured":google_configured(),"ad_url":if b.premium{None}else{env("VERTICE_ADSTERRA_IFRAME_URL").filter(|u|u.starts_with("https://"))},"interstitial_url":if b.premium{None}else{env("VERTICE_ADSTERRA_INTERSTITIAL_URL").filter(|u|u.starts_with("https://"))}})))
 }
 #[derive(Deserialize)] struct NewKey {name:String,scopes:Vec<String>}
 async fn keys(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
@@ -303,7 +307,7 @@ async fn paypal_webhook(State(p):State<Arc<Platform>>,h:HeaderMap,Json(event):Js
  if let Some(next)=details["billing_info"]["next_billing_time"].as_str(){
  let until:i64=sqlx::query_scalar("SELECT extract(epoch FROM ($1::text)::timestamptz)::bigint").bind(next).fetch_one(&mut *tx).await.map_err(db_err)?;
  if until>now()&&until<now()+35*DAY{
- sqlx::query("UPDATE vertice_v2.users SET daily=CASE WHEN premium_until<=$3 THEN 10000 ELSE daily END,bank=CASE WHEN premium_until<=$3 THEN 0 ELSE bank END,premium_until=GREATEST(premium_until,$2) WHERE id=$1").bind(&uid).bind(until).bind(now()).execute(&mut *tx).await.map_err(db_err)?;
+ sqlx::query("UPDATE vertice_v2.users SET daily=CASE WHEN premium_until<=$3 THEN 10000 ELSE daily END,bank=CASE WHEN premium_until<=$3 THEN 0 ELSE bank END,cycle_at=CASE WHEN premium_until<=$3 AND cycle_at>0 THEN $3 ELSE cycle_at END,premium_until=GREATEST(premium_until,$2) WHERE id=$1").bind(&uid).bind(until).bind(now()).execute(&mut *tx).await.map_err(db_err)?;
  }
  }}
  tx.commit().await.map_err(db_err)?;Ok(Json(json!({"ok":true})))
@@ -314,9 +318,10 @@ async fn notices(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>
 }
 async fn status(State(p):State<Arc<Platform>>)->Result<Json<Value>>{
  let rows=sqlx::query("SELECT * FROM vertice_v2.endpoint_stats").fetch_all(&p.db).await.map_err(db_err)?;
+ let flags=sqlx::query("SELECT endpoint,enabled FROM vertice_v2.endpoint_settings").fetch_all(&p.db).await.map_err(db_err)?;
  Ok(Json(json!(endpoints().iter().map(|e|{
  let r=rows.iter().find(|r|r.get::<String,_>("endpoint")==e.path);
- let state=if !configured(e){"not_configured"}else{match r{Some(r) if now()-r.get::<i64,_>("last_at")<DAY=>if r.get::<i32,_>("last_status")==200{"operational"}else{"degraded"},_=>"unverified"}};
+ let state=if flags.iter().any(|r|r.get::<String,_>("endpoint")==e.path&&!r.get::<bool,_>("enabled")){"maintenance"}else if !configured(e){"not_configured"}else{match r{Some(r) if now()-r.get::<i64,_>("last_at")<DAY=>if r.get::<i32,_>("last_status")==200{"operational"}else{"degraded"},_=>"unverified"}};
  json!({"endpoint":e.path,"state":state,"ok":r.map(|r|r.get::<i64,_>("ok")).unwrap_or(0),"failed":r.map(|r|r.get::<i64,_>("failed")).unwrap_or(0),"last_at":r.map(|r|r.get::<i64,_>("last_at"))})
  }).collect::<Vec<_>>())))
 }
@@ -354,6 +359,12 @@ async fn general(State(p):State<Arc<Platform>>,req:Request)->Result<Json<Value>>
  let path=req.uri().path().to_owned();let data=if req.method()==axum::http::Method::GET {let pairs:HashMap<String,String>=url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).into_owned().collect();json!(pairs)}else{let b=axum::body::to_bytes(req.into_body(),1024*1024).await.map_err(|_|bad("Body too large."))?;serde_json::from_slice(&b).map_err(|_|bad("Invalid JSON"))?};
  let e=endpoints().into_iter().find(|e|e.path==path).ok_or_else(||err(404,"not_found","Endpoint not found"))?;
  if let Some(provider)=e.provider{
+ if e.category=="download" {
+ let target=url::Url::parse(val(&data,"url")?).map_err(|_|bad("Invalid media URL"))?;
+ if target.scheme()!="https"||!target.username().is_empty()||target.password().is_some(){return Err(bad("Use a public HTTPS media URL."))}
+ let hosts:&[&str]=match path.as_str(){"/v1/download/youtube"=>&["youtube.com","youtu.be"],"/v1/download/tiktok"=>&["tiktok.com"],"/v1/download/instagram"=>&["instagram.com"],"/v1/download/facebook"=>&["facebook.com","fb.watch"],"/v1/download/twitter"=>&["x.com","twitter.com"],"/v1/download/pinterest"=>&["pinterest.com","pin.it"],"/v1/download/soundcloud"=>&["soundcloud.com"],"/v1/download/reddit"=>&["reddit.com","redd.it"],_=>&[]};
+ if !target.host_str().is_some_and(|h|hosts.iter().any(|x|h==*x||h.ends_with(&format!(".{x}")))){return Err(bad("URL does not belong to the requested platform."))}
+ }
  let url=env(provider).ok_or_else(unavailable)?;
  let mut r=p.http.post(url).json(&json!({"endpoint":path,"parameters":data}));
  if let Some(k)=env(&format!("{provider}_KEY")){r=r.bearer_auth(k);}

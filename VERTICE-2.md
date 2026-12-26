@@ -43,7 +43,7 @@ Run with VERTICE_V2=1. Without it the old site/API are still available.
 - PayPal server-side plan validation and webhook verification scaffold.
 - Pending: configure and live-test external providers, real PayPal sandbox,
   email verification/recovery and mail delivery, Adsterra interstitial approval
-  and integration, complete endpoint list, full admin audit/credentials UI,
+  verification, complete endpoint list, full admin audit/credentials UI,
   cancellation management, payment fraud/reconciliation, secure legal copy,
   extended security/load/credit boundary tests, full i18n, actual uptime probes.
   Existing legacy work/private admin routes are not exposed in v2; /v1/models
