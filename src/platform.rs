@@ -1,3 +1,5 @@
+#[path = "media_public.rs"]
+mod media_public;
 use super::{ApiError, AppState};
 use axum::{body::Body, extract::{State, Path, Query, Request}, http::{header, HeaderMap, HeaderValue, StatusCode}, middleware::{self, Next}, response::{IntoResponse, Redirect, Response}, routing::{get, post, delete}, Json, Router};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier, password_hash::{PasswordHash, SaltString, rand_core::OsRng}};
@@ -69,7 +71,7 @@ fn endpoints()->Vec<Endpoint> {
  add!("POST","/v1/responses","ai",1,"Responses",json!({"model":"","input":"Hola"}),Some("VERTICE_RESPONSES_URL"));
  add!("POST","/v1/embeddings","ai",1,"Embeddings",json!({"model":"","input":"Hola"}),Some("VERTICE_EMBEDDINGS_URL"));
  add!("POST","/v1/images/edits","ai",10,"Image edits",json!({"image_base64":"","prompt":""}),Some("VERTICE_IMAGE_URL"));
- add!("POST","/v1/audio/transcriptions","ai",4,"Audio transcription",json!({"audio_base64":""}),Some("VERTICE_SPEECH_URL"));
+ add!("POST","/v1/audio/transcriptions","ai",4,"Audio transcription",json!({"audio_base64":"","language":"es","filename":"audio.mp3"}),Some("VERTICE_SPEECH_URL"));
  for (path,title) in [("/v1/download/youtube","YouTube"),("/v1/download/tiktok","TikTok"),("/v1/download/instagram","Instagram"),("/v1/download/facebook","Facebook"),("/v1/download/twitter","X"),("/v1/download/pinterest","Pinterest"),("/v1/download/soundcloud","SoundCloud"),("/v1/download/reddit","Reddit")]{
  v.push(Endpoint{method:"GET",path,category:"download",cost:if title=="YouTube"{3}else{2},title,example:json!({"url":"","authorized":"true"}),provider:Some("VERTICE_DOWNLOAD_URL")});}
  add!("GET","/v1/download/drive","download",2,"Google Drive",json!({"url":"","authorized":"true"}),Some("VERTICE_DOWNLOAD_URL"));
@@ -106,7 +108,7 @@ fn endpoints()->Vec<Endpoint> {
  add!("GET","/v1/dev/npm/package","dev",1,"NPM package",json!({"name":"react"}),None);
  v
 }
-fn configured(e:&Endpoint)->bool {e.provider.is_none_or(|k|std::env::var(k).ok().is_some_and(|v| !v.is_empty()))||e.path=="/v1/download/drive"||e.path=="/v1/download/tiktok"||e.path=="/v1/download/reddit"}
+fn configured(e:&Endpoint)->bool {media_public::builtin(e.path)||e.provider.is_none_or(|k|std::env::var(k).ok().is_some_and(|v| !v.is_empty()))||e.path=="/v1/download/drive"||e.path=="/v1/download/tiktok"||e.path=="/v1/download/reddit"}
 async fn catalog(State(p):State<Arc<Platform>>)->Result<Json<Value>> {
  let rows=sqlx::query("SELECT * FROM vertice_v2.endpoint_settings").fetch_all(&p.db).await.map_err(db_err)?;
  Ok(Json(json!({"google_configured":google_configured(),"categories":CATEGORIES,"endpoints":endpoints().iter().map(|e|{
@@ -554,9 +556,16 @@ async fn admin_endpoint(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<E
 fn val<'a>(data:&'a Value,key:&str)->Result<&'a str>{data[key].as_str().filter(|s|s.len()<=400_000).ok_or_else(||bad("Missing or invalid string parameter."))}
 fn xml_escape(s:&str)->String{s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;").replace('\'',"&apos;")}
 async fn general(State(p):State<Arc<Platform>>,req:Request)->Result<Json<Value>>{
- let path=req.uri().path().to_owned();let data=if req.method()==axum::http::Method::GET {let pairs:HashMap<String,String>=url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).into_owned().collect();json!(pairs)}else{let b=axum::body::to_bytes(req.into_body(),1024*1024).await.map_err(|_|bad("Body too large."))?;serde_json::from_slice(&b).map_err(|_|bad("Invalid JSON"))?};
+ let path=req.uri().path().to_owned();let data=if req.method()==axum::http::Method::GET {let pairs:HashMap<String,String>=url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).into_owned().collect();json!(pairs)}else{let b=axum::body::to_bytes(req.into_body(),if path=="/v1/audio/transcriptions"{12*1024*1024}else{1024*1024}).await.map_err(|_|bad("Body too large."))?;serde_json::from_slice(&b).map_err(|_|bad("Invalid JSON"))?};
  let e=endpoints().into_iter().find(|e|e.path==path).ok_or_else(||err(404,"not_found","Endpoint not found"))?;
  if let Some(provider)=e.provider{
+ if env(provider).is_none() && media_public::builtin(&path) {
+  return match path.as_str() {
+   "/v1/images/generations"=>media_public::image(&p,&data).await.map(Json),
+   "/v1/audio/transcriptions"=>media_public::transcribe(&p,&data).await.map(Json),
+   _=>Err(unavailable()),
+  }
+ }
  if e.category=="download" {
  if data["authorized"]!=true && data["authorized"]!="true"{return Err(bad("Confirm that you own or have authorization to download this content: authorized=true."))}
  let target=url::Url::parse(val(&data,"url")?).map_err(|_|bad("Invalid media URL"))?;
@@ -633,8 +642,8 @@ async fn css()->Response{([(header::CONTENT_TYPE,"text/css; charset=utf-8"),(hea
 async fn js()->Response{([(header::CONTENT_TYPE,"text/javascript; charset=utf-8"),(header::CACHE_CONTROL,"public, max-age=3600")],include_str!("../public/v2/app.js")).into_response()}
 pub fn router(p:Arc<Platform>)->Router<Arc<AppState>>{
  let mut generic=Router::new();
- for e in endpoints().into_iter().filter(|e|!["/v1/models","/v1/chat/completions"].contains(&e.path)){generic=if e.method=="GET"{generic.route(e.path,get(general))}else{generic.route(e.path,post(general))};}
- let api=Router::<Arc<AppState>>::new().route("/v1/models",get(super::models_endpoint)).route("/v1/chat/completions",post(super::chat_completions_endpoint)).merge(generic.with_state::<Arc<AppState>>(p.clone())).route_layer(middleware::from_fn_with_state(p.clone(),gate));
+ for e in endpoints().into_iter().filter(|e|!["/v1/models","/v1/chat/completions","/v1/audio/speech","/v1/audio/transcriptions"].contains(&e.path)){generic=if e.method=="GET"{generic.route(e.path,get(general))}else{generic.route(e.path,post(general))};}
+ let api=Router::<Arc<AppState>>::new().route("/v1/models",get(super::models_endpoint)).route("/v1/chat/completions",post(super::chat_completions_endpoint)).merge(Router::new().route("/v1/audio/speech",post(media_public::speech)).route("/v1/audio/transcriptions",post(media_public::transcription).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024))).with_state::<Arc<AppState>>(p.clone())).merge(generic.with_state::<Arc<AppState>>(p.clone())).route_layer(middleware::from_fn_with_state(p.clone(),gate));
  let mut pages=Router::new();
  for route in ["/","/home","/docs","/apis","/models","/pricing","/status","/changelog","/terms","/privacy","/login","/register","/forgot-password","/reset-password","/verify-email","/dashboard","/playground","/dashboard/{*page}","/admin","/admin/{*page}"]{pages=pages.route(route,get(page));}
  pages=pages.route("/v2/font.css",get(font_css)).route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/opencode.json",get(opencode)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/usage",get(usage)).route("/account/holiday",get(holiday)).route("/account/holiday/{day}",post(holiday_claim)).route("/account/owner/activate",post(activate_owner)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/cancel-subscription",post(cancel_subscription)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));

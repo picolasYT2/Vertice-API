@@ -75,3 +75,30 @@ La cuenta OAuth debe coincidir con GMAIL_USER. En modo de prueba de una aplicaci
 externa, Google puede limitar usuarios y hacer vencer el refresh token a los
 7 días. Revisar los requisitos de publicación y verificación de Google antes de
 abrir el servicio al público. Las cuotas y políticas de Gmail siguen aplicando.
+
+## Multimedia pública
+
+Vértice usa proveedores externos sin credenciales ni cookies de proveedor para
+las siguientes rutas. El acceso a Vértice conserva su API key y sus cuotas.
+Si se configura `VERTICE_IMAGE_URL` o `VERTICE_SPEECH_URL`, se usa el adaptador
+personalizado correspondiente en lugar del proveedor predeterminado.
+
+- `POST /v1/images/generations` usa Pollinations Classic (Sana). JSON
+  `{"prompt":"Una taza azul","size":"768x512","n":1}`. Devuelve
+  `data[0].b64_json` y `mime_type`. Admite 768x768, 768x512, 512x768 y
+  512x512. Se aplica el límite externo aproximado de una imagen cada 45 segundos
+  por IP. El proveedor incorpora su marca de agua.
+- `POST /v1/audio/speech` usa Prexzy TTS. JSON
+  `{"input":"Hola mundo","language":"es","response_format":"mp3"}`.
+  Devuelve audio binario. Idiomas es, en, pt, fr, de e it. La voz depende del idioma.
+  El texto se envía al proveedor en la URL de consulta.
+- `POST /v1/audio/transcriptions` usa STT.ai Whisper. Acepta multipart con
+  `file` y `language`, o JSON con `audio_base64`, `filename` y `language`.
+  Máximo 8 MiB. Devuelve JSON con texto, idioma y segmentos. La cuota anónima
+  anunciada es de 3 transcripciones diarias por IP.
+
+Los proveedores reciben los prompts, textos o audios. Informá a tus usuarios y
+obtené su autorización antes de enviar información sensible. Los límites,
+disponibilidad y condiciones dependen de terceros. Revisá sus condiciones de uso
+antes de ofrecer el servicio comercialmente. Los errores de cuota se devuelven como
+HTTP 429 y los fallos del proveedor como 502.
