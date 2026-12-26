@@ -31,6 +31,7 @@ const NEW_SOURCES: &[&str] = &[
     "sambanova",
     "requesty",
     "openrouter",
+    "silvrai",
 ];
 
 const DAHL_MODELS: &[&str] = &[
@@ -74,6 +75,7 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("literouter", "https://api.literouter.com/v1/", "LITEROUTER_API_KEY"),
     ("unorouter", "https://api.unorouter.com/v1/", "UNOROUTER_API_KEY"),
     ("uncensoredlabs", "https://uncensoredlabs.dev/v1/", "UNCENSOREDLABS_API_KEY"),
+    ("silvrai", "https://api.silvrai.net/v1/", "SILVRAI_API_KEY"),
 ];
 
 pub fn is_qwen_model(id: &str) -> bool {
@@ -165,6 +167,15 @@ fn is_free(source: &str, entry: &Value) -> bool {
         return id.ends_with(":free")
             && entry.get("free").and_then(|v| v.as_bool()) == Some(true)
             && entry.get("type").and_then(|v| v.as_str()) == Some("chat");
+    }
+    if source == "silvrai" {
+        // Chat models only, and every published rate must be zero.
+        return entry.get("kind").and_then(|v| v.as_str()) == Some("chat")
+            && entry.get("pricing").and_then(|v| v.as_object()).is_some_and(|rates| {
+                rates.contains_key("input_per_million_usd")
+                    && rates.contains_key("output_per_million_usd")
+                    && rates.values().all(|v| v.as_f64() == Some(0.0))
+            });
     }
     if source == "tokenharbor" {
         return id.ends_with(":free");
@@ -995,4 +1006,19 @@ pub async fn verified_free_models(provider: &FreeProvider) -> Vec<ModelMeta> {
             owned_by: provider.id.clone(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod silvrai_tests {
+    use super::is_free;
+    use serde_json::json;
+    #[test]
+    fn only_zero_priced_chat_models_are_free() {
+        let zero = json!({"input_per_million_usd":0.0,"output_per_million_usd":0.0});
+        assert!(is_free("silvrai", &json!({"id":"flint-latest","kind":"chat","pricing":zero})));
+        assert!(!is_free("silvrai", &json!({"id":"flux","kind":"image","pricing":zero})));
+        assert!(!is_free("silvrai", &json!({"id":"paid","kind":"chat","pricing":{"input_per_million_usd":0.1,"output_per_million_usd":0.0}})));
+        assert!(!is_free("silvrai", &json!({"id":"live","kind":"chat","pricing":{"input_per_million_usd":0.0,"output_per_million_usd":0.0,"input_audio_per_million_usd":1.0}})));
+        assert!(!is_free("silvrai", &json!({"id":"unpriced","kind":"chat"})));
+    }
 }
