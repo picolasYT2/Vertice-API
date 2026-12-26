@@ -54,3 +54,15 @@ CREATE TABLE IF NOT EXISTS vertice_v2.mail_outbox (
  id text PRIMARY KEY, user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
  subject text NOT NULL, body text NOT NULL, created_at bigint NOT NULL, attempts integer NOT NULL DEFAULT 0
 );
+
+-- Aggregated counters only, not request payloads or per-request histories.
+CREATE TABLE IF NOT EXISTS vertice_v2.usage_daily (
+ user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
+ day bigint NOT NULL, ok bigint NOT NULL DEFAULT 0, failed bigint NOT NULL DEFAULT 0,
+ credits bigint NOT NULL DEFAULT 0, PRIMARY KEY(user_id,day)
+);
+
+CREATE TABLE IF NOT EXISTS vertice_v2.owner_activations (
+ user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
+ email text NOT NULL, code_hash text PRIMARY KEY, activated_at bigint NOT NULL
+);
