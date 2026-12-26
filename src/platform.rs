@@ -193,13 +193,15 @@ async fn session(p:&Platform,uid:&str)->Result<Response>{
 #[derive(Deserialize)] struct Auth {email:String,password:String,name:Option<String>,referral:Option<String>}
 async fn register(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<Auth>)->Result<Response>{
  csrf(&p,&h)?; let email=b.email.trim().to_lowercase(); let name=b.name.unwrap_or_default().trim().to_string();
- if email.len()>254 || !email.contains('@') || email.contains(char::is_whitespace) || name.is_empty() || name.len()>100 || b.password.len()<10 || b.password.len()>256 {return Err(bad("Name, email and password (10–256 characters) required."))}
+ if !safe_mailbox(&email) || name.is_empty() || name.len()>100 || b.password.len()<10 || b.password.len()>256 {return Err(bad("Name, email and password (10–256 characters) required."))}
  let permit=p.auth_queue.clone().try_acquire_owned().map_err(|_|err(503,"busy","Try again shortly."))?;
  let password=tokio::task::spawn_blocking(move||{let _permit=permit;Argon2::default().hash_password(b.password.as_bytes(),&SaltString::generate(&mut OsRng)).map(|x|x.to_string()).map_err(|_|bad("Password hashing failed"))}).await.map_err(|_|unavailable())??;
  let uid=id();
  let result=sqlx::query("INSERT INTO vertice_v2.users(id,email,name,password_hash,referred_by,created_at) VALUES($1,$2,$3,$4,(SELECT id FROM vertice_v2.users WHERE id=$5 AND NOT blocked),$6) ON CONFLICT(email) DO NOTHING")
- .bind(&uid).bind(email).bind(name).bind(password).bind(b.referral).bind(now()).execute(&p.db).await.map_err(db_err)?;
+ .bind(&uid).bind(&email).bind(name).bind(password).bind(b.referral).bind(now()).execute(&p.db).await.map_err(db_err)?;
  if result.rows_affected()==0{return Err(err(409,"account_exists","Account already registered."))}
+ // The account remains usable for requesting another link if delivery fails.
+ if mail_configured(){let _=issue_email_token(&p,&uid,&email,"verify").await;}
  session(&p,&uid).await
 }
 async fn login(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<Auth>)->Result<Response>{
@@ -349,8 +351,43 @@ async fn google_callback(State(p):State<Arc<Platform>>,h:HeaderMap,Query(q):Quer
  if n==0{return Err(err(409,"account_exists","Account already exists. Use the original sign-in method."))}uid};
  let mut r=session(&p,&uid).await?;*r.status_mut()=StatusCode::SEE_OTHER;r.headers_mut().insert(header::LOCATION,HeaderValue::from_static("/dashboard"));r.headers_mut().append(header::SET_COOKIE,HeaderValue::from_str(&format!("vrt_oauth=; Path=/account/google; HttpOnly; SameSite=Lax; Max-Age=0{}",secure(&p))).unwrap());Ok(r)
 }
-fn mail_configured()->bool {env("VERTICE_MAIL_URL").is_some()&&env("VERTICE_MAIL_TOKEN").is_some()&&env("VERTICE_MAIL_FROM").is_some()}
+fn gmail_configured()->bool {
+ ["GMAIL_USER","GMAIL_OAUTH_CLIENT_ID","GMAIL_OAUTH_CLIENT_SECRET","GMAIL_OAUTH_REFRESH_TOKEN"]
+ .iter().all(|k|env(k).is_some())
+}
+fn mail_configured()->bool {gmail_configured()||(env("VERTICE_MAIL_URL").is_some()&&env("VERTICE_MAIL_TOKEN").is_some()&&env("VERTICE_MAIL_FROM").is_some())}
+fn safe_mailbox(s:&str)->bool {
+ s.len()<=254 && s.is_ascii() && !s.bytes().any(|b| b<=32 || b==127 || b==b'<' || b==b'>' || b==b',' || b==b';' || b==b':' || b==b'"')
+ && s.split('@').count()==2 && s.split('@').all(|v|!v.is_empty()) && s.split('@').nth(1).is_some_and(|v|v.contains('.'))
+}
+fn gmail_message(from:&str,to:&str,subject:&str,body:&str)->Result<String>{
+ use base64::engine::general_purpose::{STANDARD,URL_SAFE_NO_PAD};
+ if !safe_mailbox(from)||!safe_mailbox(to)||subject.contains(['\r','\n']){return Err(bad("Invalid email address or subject"))}
+ let encoded=STANDARD.encode(body.as_bytes());
+ let wrapped=encoded.as_bytes().chunks(76).map(|x|std::str::from_utf8(x).unwrap_or_default()).collect::<Vec<_>>().join("\r\n");
+ let subject=STANDARD.encode(subject.as_bytes());
+ let raw=format!("From: Vertice API <{from}>\r\nTo: {to}\r\nSubject: =?UTF-8?B?{subject}?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{wrapped}\r\n");
+ // Header display names must also use ASCII on the wire.
+ let raw=raw.replacen("Vértice API", "=?UTF-8?B?VsOp cnRpY2UgQVBJ?=".replace(' ',"").as_str(),1);
+ Ok(URL_SAFE_NO_PAD.encode(raw.as_bytes()))
+}
+async fn gmail_send(p:&Platform,email:&str,subject:&str,body:&str)->Result<()>{
+ let from=env("GMAIL_USER").ok_or_else(unavailable)?;
+ let raw=gmail_message(&from,email,subject,body)?;
+ let client=env("GMAIL_OAUTH_CLIENT_ID").ok_or_else(unavailable)?;
+ let secret=env("GMAIL_OAUTH_CLIENT_SECRET").ok_or_else(unavailable)?;
+ let refresh=env("GMAIL_OAUTH_REFRESH_TOKEN").ok_or_else(unavailable)?;
+ let response=p.http.post("https://oauth2.googleapis.com/token")
+ .form(&[("grant_type","refresh_token"),("client_id",client.as_str()),("client_secret",secret.as_str()),("refresh_token",refresh.as_str())])
+ .send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unavailable())?
+ .json::<Value>().await.map_err(|_|unavailable())?;
+ let access=response["access_token"].as_str().ok_or_else(unavailable)?;
+ p.http.post("https://gmail.googleapis.com/gmail/v1/users/me/messages/send").bearer_auth(access)
+ .json(&json!({"raw":raw})).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unavailable())?;
+ Ok(())
+}
 async fn send_mail(p:&Platform,email:&str,subject:&str,body:&str)->Result<()>{
+ if gmail_configured(){return gmail_send(p,email,subject,body).await}
  let url=env("VERTICE_MAIL_URL").ok_or_else(unavailable)?;let from=env("VERTICE_MAIL_FROM").ok_or_else(unavailable)?;let token=env("VERTICE_MAIL_TOKEN").ok_or_else(unavailable)?;
  p.http.post(url).bearer_auth(token).json(&json!({"from":from,"to":[email],"subject":subject,"text":body})).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unavailable())?;Ok(())
 }
@@ -369,7 +406,8 @@ async fn issue_email_token(p:&Platform,uid:&str,email:&str,purpose:&str)->Result
  sqlx::query("INSERT INTO vertice_v2.email_tokens VALUES($1,$2,$3,$4)").bind(hash(&t)).bind(uid).bind(purpose).bind(now()+30*60).execute(&mut *tx).await.map_err(db_err)?;
  tx.commit().await.map_err(db_err)?;
  let page=if purpose=="reset"{"reset-password"}else{"verify-email"};
- let result=send_mail(p,email,"Vértice API", &format!("Open {}/{page}#token={t} within 30 minutes. Ignore if you did not request this.",p.origin)).await;
+ let action=if purpose=="reset"{"Restablecé tu contraseña"}else{"Verificá tu correo"};
+ let result=send_mail(p,email,"Vértice API", &format!("{action}\n\n{}/{page}#token={t}\n\nEl enlace vence en 30 minutos. Si no lo solicitaste, ignorá este mensaje.",p.origin)).await;
  if result.is_err(){let _=sqlx::query("DELETE FROM vertice_v2.email_tokens WHERE hash=$1").bind(hash(&t)).execute(&p.db).await;}result
 }
 #[derive(Deserialize)] struct EmailRequest {email:String}
@@ -606,5 +644,15 @@ pub fn router(p:Arc<Platform>)->Router<Arc<AppState>>{
 mod tests {
  use super::*;
  #[test] fn registry_is_unique(){let es=endpoints();let mut paths=std::collections::HashSet::new();for e in es{assert!(paths.insert((e.method,e.path)));assert!(CATEGORIES.contains(&e.category));assert!(e.cost>=0);}assert!(CATEGORIES.iter().all(|c|endpoints().iter().any(|e|e.category==*c)));}
+ #[test] fn gmail_mime_is_safe(){
+  use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+  use base64::Engine;
+  let raw=gmail_message("sender@gmail.com","recipient@example.com","Vértice API","Hola mundo").ok().unwrap();
+  let mime=String::from_utf8(URL_SAFE_NO_PAD.decode(raw).unwrap()).unwrap();
+  assert!(mime.contains("To: recipient@example.com\r\n"));
+  assert!(mime.contains("SG9sYSBtdW5kbw=="));
+  assert!(gmail_message("sender@gmail.com","x@example.com\r\nBcc: bad@example.com","test","body").is_err());
+  assert!(gmail_message("sender@gmail.com","x@example.com","test\r\nBcc: bad","body").is_err());
+ }
  #[test] fn tokens_and_encoding(){assert_eq!(token().len(),64);assert_ne!(token(),token());assert_eq!(hash("abc"),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");assert_eq!(xml_escape("<&>"),"&lt;&amp;&gt;");}
 }

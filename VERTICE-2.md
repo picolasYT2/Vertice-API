@@ -52,3 +52,26 @@ Run with VERTICE_V2=1. Without it the old site/API are still available.
 - Database and service migration must be staged without changing OmniAI or VPS.
   Do not activate VERTICE_V2 until these checks pass. Render service's existing
   domain and settings remain intact. Rollback: previous commit and config.
+
+## Gmail API en Render Free
+
+Render Free bloquea SMTP saliente en 25, 465 y 587. Vértice usa Gmail API por
+HTTPS cuando se configuran `GMAIL_USER`, `GMAIL_OAUTH_CLIENT_ID`,
+`GMAIL_OAUTH_CLIENT_SECRET` y `GMAIL_OAUTH_REFRESH_TOKEN`. No usa contraseñas
+de aplicación de Gmail. La integración HTTP anterior sigue disponible como respaldo
+de configuración si no se configuró Gmail.
+
+1. En Google Cloud Console, habilitar Gmail API y configurar la pantalla de
+   consentimiento OAuth. Crear un cliente OAuth de tipo aplicación de escritorio
+   y descargar el JSON. Autorizar la cuenta Gmail remitente.
+2. Ejecutar localmente `node scripts/setup-gmail-oauth.mjs /ruta/cliente.json`.
+   Abrir el enlace mostrado y completar el consentimiento. El script guarda los
+   secretos en `~/.vertice-gmail-oauth.json` con permisos 0600 y no los imprime.
+3. Configurar los tres valores del archivo y `GMAIL_USER` en Environment de Render.
+   No subir el JSON al repositorio. Redesplegar y probar un registro y la
+   recuperación de contraseña con una cuenta de prueba.
+
+La cuenta OAuth debe coincidir con GMAIL_USER. En modo de prueba de una aplicación
+externa, Google puede limitar usuarios y hacer vencer el refresh token a los
+7 días. Revisar los requisitos de publicación y verificación de Google antes de
+abrir el servicio al público. Las cuotas y políticas de Gmail siguen aplicando.
