@@ -72,6 +72,7 @@ fn endpoints()->Vec<Endpoint> {
  add!("POST","/v1/audio/transcriptions","ai",4,"Audio transcription",json!({"audio_base64":""}),Some("VERTICE_SPEECH_URL"));
  for (path,title) in [("/v1/download/youtube","YouTube"),("/v1/download/tiktok","TikTok"),("/v1/download/instagram","Instagram"),("/v1/download/facebook","Facebook"),("/v1/download/twitter","X"),("/v1/download/pinterest","Pinterest"),("/v1/download/soundcloud","SoundCloud"),("/v1/download/reddit","Reddit")]{
  v.push(Endpoint{method:"GET",path,category:"download",cost:if title=="YouTube"{3}else{2},title,example:json!({"url":"","authorized":"true"}),provider:Some("VERTICE_DOWNLOAD_URL")});}
+ add!("GET","/v1/download/drive","download",2,"Google Drive",json!({"url":"","authorized":"true"}),Some("VERTICE_DOWNLOAD_URL"));
  add!("POST","/v1/alight-motion/validate","alight-motion",1,"Validate exported XML",json!({"xml":"<scene title=\"Example\"/>"}),None);
  add!("POST","/v1/alight-motion/metadata","alight-motion",1,"Exported project metadata",json!({"xml":"<scene title=\"Example\"/>"}),None);
  add!("POST","/v1/alight-motion/process","alight-motion",5,"Process authorized export",json!({"xml":"<scene/>"}),Some("VERTICE_ALIGHT_URL"));
@@ -105,7 +106,7 @@ fn endpoints()->Vec<Endpoint> {
  add!("GET","/v1/dev/npm/package","dev",1,"NPM package",json!({"name":"react"}),None);
  v
 }
-fn configured(e:&Endpoint)->bool {e.provider.is_none_or(|k|std::env::var(k).ok().is_some_and(|v| !v.is_empty()))||(e.path=="/v1/download/tiktok"&&env("VERTICE_GHOST_BASE_URL").is_some())}
+fn configured(e:&Endpoint)->bool {e.provider.is_none_or(|k|std::env::var(k).ok().is_some_and(|v| !v.is_empty()))||e.path=="/v1/download/drive"||e.path=="/v1/download/tiktok"}
 async fn catalog(State(p):State<Arc<Platform>>)->Result<Json<Value>> {
  let rows=sqlx::query("SELECT * FROM vertice_v2.endpoint_settings").fetch_all(&p.db).await.map_err(db_err)?;
  Ok(Json(json!({"google_configured":google_configured(),"categories":CATEGORIES,"endpoints":endpoints().iter().map(|e|{
@@ -522,16 +523,26 @@ async fn general(State(p):State<Arc<Platform>>,req:Request)->Result<Json<Value>>
  if data["authorized"]!=true && data["authorized"]!="true"{return Err(bad("Confirm that you own or have authorization to download this content: authorized=true."))}
  let target=url::Url::parse(val(&data,"url")?).map_err(|_|bad("Invalid media URL"))?;
  if target.scheme()!="https"||!target.username().is_empty()||target.password().is_some(){return Err(bad("Use a public HTTPS media URL."))}
- let hosts:&[&str]=match path.as_str(){"/v1/download/youtube"=>&["youtube.com","youtu.be"],"/v1/download/tiktok"=>&["tiktok.com"],"/v1/download/instagram"=>&["instagram.com"],"/v1/download/facebook"=>&["facebook.com","fb.watch"],"/v1/download/twitter"=>&["x.com","twitter.com"],"/v1/download/pinterest"=>&["pinterest.com","pin.it"],"/v1/download/soundcloud"=>&["soundcloud.com"],"/v1/download/reddit"=>&["reddit.com","redd.it"],_=>&[]};
+ let hosts:&[&str]=match path.as_str(){"/v1/download/drive"=>&["drive.google.com"],"/v1/download/youtube"=>&["youtube.com","youtu.be"],"/v1/download/tiktok"=>&["tiktok.com"],"/v1/download/instagram"=>&["instagram.com"],"/v1/download/facebook"=>&["facebook.com","fb.watch"],"/v1/download/twitter"=>&["x.com","twitter.com"],"/v1/download/pinterest"=>&["pinterest.com","pin.it"],"/v1/download/soundcloud"=>&["soundcloud.com"],"/v1/download/reddit"=>&["reddit.com","redd.it"],_=>&[]};
  if !target.host_str().is_some_and(|h|hosts.iter().any(|x|h==*x||h.ends_with(&format!(".{x}")))){return Err(bad("URL does not belong to the requested platform."))}
  }
+ if path=="/v1/download/drive"{
+ let target=url::Url::parse(val(&data,"url")?).map_err(|_|bad("Invalid Drive URL"))?;
+ let id=target.path_segments().and_then(|mut v|{while let Some(x)=v.next(){if x=="d"{return v.next().map(str::to_owned)}}None}).or_else(||target.query_pairs().find(|(k,_)|k=="id").map(|(_,v)|v.to_string())).filter(|v|v.len()>=15&&v.len()<=200&&v.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')).ok_or_else(||bad("Invalid Drive file ID"))?;
+ let mut url=url::Url::parse("https://drive.google.com/uc").map_err(|_|unavailable())?;url.query_pairs_mut().append_pair("export","download").append_pair("id",&id);
+ return Ok(Json(json!({"platform":"drive","file_id":id,"download_url":url.as_str(),"access_verified":false})))
+ }
  if path=="/v1/download/tiktok"&&env(provider).is_none(){
- let base=env("VERTICE_GHOST_BASE_URL").ok_or_else(unavailable)?;let base=url::Url::parse(&base).map_err(|_|unavailable())?;
- if base.scheme()!="https"||base.host_str().is_none(){return Err(unavailable())}
- let endpoint=base.join("/api/download/tiktok").map_err(|_|unavailable())?;
- let r=p.http.get(endpoint).query(&[("url",val(&data,"url")?)]).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|err(502,"provider_error","Ghost API unavailable"))?.json::<Value>().await.map_err(|_|unavailable())?;
- let link=r["video"].as_str().and_then(|s|url::Url::parse(s).ok()).filter(|u|u.scheme()=="https").ok_or_else(||err(502,"provider_error","No authorized media link returned"))?;
- return Ok(Json(json!({"platform":"tiktok","video_url":link.as_str(),"author":r["author"],"description":r["description"]})))
+ let home=p.http.get("https://ssstik.io/").header("User-Agent","Mozilla/5.0").send().await.map_err(|_|err(502,"provider_error","TikTok provider unavailable"))?.error_for_status().map_err(|_|err(502,"provider_error","TikTok provider rejected request"))?;
+ let mut html=Vec::new();let mut stream=home.bytes_stream();while let Some(chunk)=stream.next().await{let chunk=chunk.map_err(|_|unavailable())?;if html.len()+chunk.len()>1_000_000{return Err(err(502,"provider_error","Provider response too large"))}html.extend_from_slice(&chunk)}
+ let html=String::from_utf8_lossy(&html);let re=regex::Regex::new(r#"data-tt=["']([^"']+)["']|name=["']tt["']\s+value=["']([^"']+)["']"#).map_err(|_|unavailable())?;
+ let token=re.captures(&html).and_then(|c|c.get(1).or_else(||c.get(2))).map(|x|x.as_str()).ok_or_else(||err(502,"provider_error","TikTok provider token unavailable"))?;
+ let form=url::form_urlencoded::Serializer::new(String::new()).append_pair("id",val(&data,"url")?).append_pair("locale","en").append_pair("tt",token).finish();
+ let response=p.http.post("https://ssstik.io/abc?url=dl").header("User-Agent","Mozilla/5.0").header("Origin","https://ssstik.io").header("Referer","https://ssstik.io/").header("HX-Request","true").header("Content-Type","application/x-www-form-urlencoded").body(form).send().await.map_err(|_|err(502,"provider_error","TikTok provider unavailable"))?.error_for_status().map_err(|_|err(502,"provider_error","TikTok provider rejected request"))?;
+ let mut body=Vec::new();let mut stream=response.bytes_stream();while let Some(chunk)=stream.next().await{let chunk=chunk.map_err(|_|unavailable())?;if body.len()+chunk.len()>1_000_000{return Err(err(502,"provider_error","Provider response too large"))}body.extend_from_slice(&chunk)}
+ let text=String::from_utf8_lossy(&body).replace("&amp;","&");let re=regex::Regex::new(r#"https://[^\s"'<>]+"#).map_err(|_|unavailable())?;
+ let link=re.find_iter(&text).map(|m|m.as_str()).find(|s|url::Url::parse(s).ok().is_some_and(|u|u.host_str().is_some_and(|h|h=="tikcdn.io"||h.ends_with(".tikcdn.io"))&&u.path().starts_with("/ssstik/")&&!u.path().starts_with("/ssstik/m/"))).ok_or_else(||err(502,"provider_error","No video link returned"))?;
+ return Ok(Json(json!({"platform":"tiktok","video_url":link,"provider":"ssstik"})))
  }
  let url=env(provider).ok_or_else(unavailable)?;
  let mut r=p.http.post(url).json(&json!({"endpoint":path,"parameters":data}));
