@@ -35,7 +35,7 @@ impl IntoResponse for ApiError { fn into_response(self)->Response { ApiError::in
 impl Platform {
  pub async fn connect()->std::result::Result<Arc<Self>,Box<dyn std::error::Error>> {
   let url=std::env::var("VERTICE_DATABASE_URL")?;
-  let db=PgPoolOptions::new().max_connections(6).acquire_timeout(Duration::from_secs(6)).connect(&url).await?;
+  let db=PgPoolOptions::new().max_connections(6).acquire_timeout(Duration::from_secs(45)).connect(&url).await?;
   sqlx::raw_sql(include_str!("platform.sql")).execute(&db).await?;
   let origin=std::env::var("VERTICE_PUBLIC_ORIGIN").unwrap_or_else(|_|"https://vertice-api-u7tm.onrender.com".into()).trim_end_matches('/').to_string();
   let owner=std::env::var("VERTICE_ADMIN_EMAIL").unwrap_or_default().to_lowercase();
