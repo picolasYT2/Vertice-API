@@ -134,6 +134,7 @@ async fn session(p:&Platform,uid:&str)->Result<Response>{
 #[derive(Deserialize)] struct Auth {email:String,password:String,name:Option<String>,referral:Option<String>}
 async fn register(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<Auth>)->Result<Response>{
  csrf(&p,&h)?; let email=b.email.trim().to_lowercase(); let name=b.name.unwrap_or_default().trim().to_string();
+ if !p.owner.is_empty()&&email==p.owner{return Err(err(400,"owner_google_required","Owner account uses Google Sign-In only."))}
  if email.len()>254 || !email.contains('@') || email.contains(char::is_whitespace) || name.is_empty() || name.len()>100 || b.password.len()<10 || b.password.len()>256 {return Err(bad("Name, email and password (10–256 characters) required."))}
  let permit=p.auth_queue.clone().try_acquire_owned().map_err(|_|err(503,"busy","Try again shortly."))?;
  let password=tokio::task::spawn_blocking(move||{let _permit=permit;Argon2::default().hash_password(b.password.as_bytes(),&SaltString::generate(&mut OsRng)).map(|x|x.to_string()).map_err(|_|bad("Password hashing failed"))}).await.map_err(|_|unavailable())??;

@@ -9,7 +9,7 @@ try {
  await page.getByRole('heading',{name:/Construí más|Build more/}).waitFor();
  await page.locator('#theme').click();
  await page.locator('#lang').click();
- await page.getByRole('heading',{name:'Build more. With less.'}).waitFor();
+ await page.getByRole('heading',{name:/Build more.*With less/}).waitFor();
  await page.setViewportSize({width:390,height:844});
  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),'mobile must not overflow');
  await page.goto(base+'/register');
