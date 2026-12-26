@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgPoolOptions};
 use std::{collections::HashMap, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::sync::Semaphore;
+use subtle::ConstantTimeEq;
 
 type Result<T> = std::result::Result<T, ApiError>;
 const DAY: i64 = 86400;
@@ -50,6 +51,7 @@ impl Platform {
    let _=sqlx::query("DELETE FROM vertice_v2.mail_outbox WHERE created_at < $1 OR attempts >= 5").bind(now()-7*DAY).execute(&worker.db).await;
    if mail_configured(){let _=deliver_outbox(&worker).await;}
    let _=sqlx::query("DELETE FROM vertice_v2.login_attempts WHERE reset_at < $1").bind(now()).execute(&worker.db).await;
+   let _=sqlx::query("DELETE FROM vertice_v2.usage_daily WHERE day < $1").bind(now()-30*DAY).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.errors WHERE occurred_at < $1").bind(now()-30*DAY).execute(&worker.db).await;
   }});
   Ok(p)
@@ -106,10 +108,50 @@ fn endpoints()->Vec<Endpoint> {
 fn configured(e:&Endpoint)->bool {e.provider.is_none_or(|k|std::env::var(k).ok().is_some_and(|v| !v.is_empty()))||(e.path=="/v1/download/tiktok"&&env("VERTICE_GHOST_BASE_URL").is_some())}
 async fn catalog(State(p):State<Arc<Platform>>)->Result<Json<Value>> {
  let rows=sqlx::query("SELECT * FROM vertice_v2.endpoint_settings").fetch_all(&p.db).await.map_err(db_err)?;
- Ok(Json(json!({"categories":CATEGORIES,"endpoints":endpoints().iter().map(|e|{
+ Ok(Json(json!({"google_configured":google_configured(),"categories":CATEGORIES,"endpoints":endpoints().iter().map(|e|{
  let r=rows.iter().find(|r|r.get::<String,_>("endpoint")==e.path);
  json!({"method":e.method,"path":e.path,"category":e.category,"cost":r.map(|r|r.get::<i64,_>("cost")).unwrap_or(e.cost),"title":e.title,"example":e.example,"configured":configured(e)&&r.is_none_or(|r|r.get::<bool,_>("enabled"))})
  }).collect::<Vec<_>>() })))
+}
+
+// Public discovery only; all actual /v1 calls still pass through the API-key gate.
+async fn public_models(State(state):State<Arc<AppState>>)->Response{
+ let mut tasks=Vec::new();
+ for p in &state.config.providers {
+  let p=p.clone();let client=state.client.clone();let timeout=state.config.catalog_timeout_ms;
+  tasks.push(tokio::spawn(async move{super::load_regular_catalog(&client,&p,timeout).await}));
+ }
+ let mut models=HashMap::new();
+ let mut verified=std::collections::HashSet::new();
+ for fp in &state.free_providers{for m in super::verified_free_models(fp).await{
+  verified.insert(m.id.clone());models.insert(m.id.clone(),m);
+ }}
+ for task in tasks{if let Ok((status,items,_))=task.await{if status=="ok"{for m in items{models.entry(m.id.clone()).or_insert(m);}}}}
+ if state.puter.lock().await.ready{
+  let id=super::PUTER_PUBLIC_ID.to_string();
+  models.entry(id.clone()).or_insert(super::dashboard::ModelMeta{id,object:"model",created:0,owned_by:"puter".to_string()});
+ }
+ let models:Vec<_>=models.into_values().collect();
+ let snapshot=state.metrics.snapshot(&models,&verified,false,&std::collections::HashSet::new());
+ let observed=snapshot["models"].as_array();
+ let mut data:Vec<_>=models.iter().map(|m|{
+  let row=observed.and_then(|a|a.iter().find(|x|x["id"].as_str()==Some(m.id.as_str())));
+  let status=row.and_then(|x|x["state"].as_str()).unwrap_or("no_data");
+  json!({"id":m.id,"provider":m.owned_by,"status":status,"latency_ms":row.and_then(|x|x["latency_ms"].as_u64())})
+ }).filter(|m|m["status"]!="degraded"&&m["status"]!="offline").collect();
+ data.sort_by(|a,b|a["id"].as_str().cmp(&b["id"].as_str()));
+ let verified_count=data.iter().filter(|m|m["status"]=="ok"||m["status"]=="verified").count();
+ let mut response=Json(json!({"data":data,"verified_count":verified_count})).into_response();
+ response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("public, max-age=20"));response
+}
+async fn usage(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
+ let uid=user(&p,&h).await?;
+ let day=now()/DAY*DAY;let from=day-6*DAY;
+ let rows=sqlx::query("SELECT day,ok,failed,credits FROM vertice_v2.usage_daily WHERE user_id=$1 AND day >= $2 ORDER BY day").bind(&uid).bind(from).fetch_all(&p.db).await.map_err(db_err)?;
+ let started:Option<i64>=sqlx::query_scalar("SELECT MIN(day) FROM vertice_v2.usage_daily WHERE user_id=$1").bind(&uid).fetch_one(&p.db).await.map_err(db_err)?;
+ let history:Vec<_>=(0..7).map(|i|{let d=from+i*DAY;let r=rows.iter().find(|r|r.get::<i64,_>("day")==d);
+ json!({"day":d,"ok":r.map(|r|r.get::<i64,_>("ok")).unwrap_or(0),"failed":r.map(|r|r.get::<i64,_>("failed")).unwrap_or(0),"credits":r.map(|r|r.get::<i64,_>("credits")).unwrap_or(0)})}).collect();
+ Ok(Json(json!({"days":history,"first_recorded":started})))
 }
 
 fn cookie(headers:&HeaderMap, key:&str)->Option<String>{
@@ -134,7 +176,6 @@ async fn session(p:&Platform,uid:&str)->Result<Response>{
 #[derive(Deserialize)] struct Auth {email:String,password:String,name:Option<String>,referral:Option<String>}
 async fn register(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<Auth>)->Result<Response>{
  csrf(&p,&h)?; let email=b.email.trim().to_lowercase(); let name=b.name.unwrap_or_default().trim().to_string();
- if !p.owner.is_empty()&&email==p.owner{return Err(err(400,"owner_google_required","Owner account uses Google Sign-In only."))}
  if email.len()>254 || !email.contains('@') || email.contains(char::is_whitespace) || name.is_empty() || name.len()>100 || b.password.len()<10 || b.password.len()>256 {return Err(bad("Name, email and password (10–256 characters) required."))}
  let permit=p.auth_queue.clone().try_acquire_owned().map_err(|_|err(503,"busy","Try again shortly."))?;
  let password=tokio::task::spawn_blocking(move||{let _permit=permit;Argon2::default().hash_password(b.password.as_bytes(),&SaltString::generate(&mut OsRng)).map(|x|x.to_string()).map_err(|_|bad("Password hashing failed"))}).await.map_err(|_|unavailable())??;
@@ -171,12 +212,12 @@ async fn refresh(tx:&mut Transaction<'_,Postgres>,uid:&str,start:bool)->Result<B
 }
 async fn me(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
  let uid=user(&p,&h).await?;let mut tx=p.db.begin().await.map_err(db_err)?;let b=refresh(&mut tx,&uid,false).await?;
- let r=sqlx::query("SELECT name,email,verified,premium_until,google_sub FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
+ let r=sqlx::query("SELECT name,email,verified,premium_until,google_sub,successes,EXISTS(SELECT 1 FROM vertice_v2.owner_activations a WHERE a.user_id=users.id AND a.email=users.email) AS owner_activated FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
  let bonus:i64=sqlx::query_scalar("SELECT COALESCE(SUM(balance),0)::bigint FROM vertice_v2.bonus WHERE user_id=$1 AND expires_at>$2").bind(&uid).bind(now()).fetch_one(&mut *tx).await.map_err(db_err)?;
  let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM vertice_v2.users WHERE referred_by=$1 AND rewarded").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
  tx.commit().await.map_err(db_err)?;
- let email:String=r.get("email");let verified:bool=r.get("verified");
- Ok(Json(json!({"id":uid,"name":r.get::<String,_>("name"),"email":email,"verified":verified,"admin":verified&&r.get::<Option<String>,_>("google_sub").is_some()&&!p.owner.is_empty()&&email==p.owner,"premium":b.premium,"premium_until":r.get::<i64,_>("premium_until"),"daily":b.daily,"bank":b.bank,"bonus":bonus,"next_reset":if b.cycle==0{0}else{b.cycle+DAY},"referrals":count,"paypal_configured":paypal_configured(),"google_configured":google_configured(),"mail_configured":mail_configured(),"ad_url":if b.premium{None}else{env("VERTICE_ADSTERRA_IFRAME_URL").filter(|u|u.starts_with("https://"))},"interstitial_url":if b.premium{None}else{env("VERTICE_ADSTERRA_INTERSTITIAL_URL").filter(|u|u.starts_with("https://"))}})))
+ let email:String=r.get("email");let verified:bool=r.get("verified");let is_owner=!p.owner.is_empty()&&email==p.owner;let admin=is_owner&&(verified||r.get::<bool,_>("owner_activated"));
+ Ok(Json(json!({"id":uid,"name":r.get::<String,_>("name"),"email":email,"verified":verified,"admin":admin,"owner_pending":is_owner&&!admin,"premium":b.premium,"premium_until":r.get::<i64,_>("premium_until"),"daily":b.daily,"bank":b.bank,"bonus":bonus,"next_reset":if b.cycle==0{0}else{b.cycle+DAY},"referrals":count,"successes":r.get::<i64,_>("successes"),"paypal_configured":paypal_configured(),"google_configured":google_configured(),"mail_configured":mail_configured(),"ad_url":if b.premium{None}else{env("VERTICE_ADSTERRA_IFRAME_URL").filter(|u|u.starts_with("https://"))},"interstitial_url":if b.premium{None}else{env("VERTICE_ADSTERRA_INTERSTITIAL_URL").filter(|u|u.starts_with("https://"))}})))
 }
 #[derive(Deserialize)] struct NewKey {name:String,scopes:Vec<String>}
 async fn keys(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
@@ -230,6 +271,9 @@ async fn settle(p:&Platform,rid:&str,success:bool,status:u16)->Result<()>{
  sqlx::query("UPDATE vertice_v2.users SET rewarded=true WHERE id=$1").bind(&uid).execute(&mut *tx).await.map_err(db_err)?;
  }}
  }
+ let bonus_spent:Vec<BonusSpend>=serde_json::from_value(r.get("bonuses")).map_err(|_|unavailable())?;
+ let credits=if success{day+bank+bonus_spent.iter().map(|b|b.amount).sum::<i64>()}else{0};
+ sqlx::query("INSERT INTO vertice_v2.usage_daily(user_id,day,ok,failed,credits) VALUES($1,$2,$3,$4,$5) ON CONFLICT(user_id,day) DO UPDATE SET ok=vertice_v2.usage_daily.ok+EXCLUDED.ok,failed=vertice_v2.usage_daily.failed+EXCLUDED.failed,credits=vertice_v2.usage_daily.credits+EXCLUDED.credits").bind(&uid).bind(now()/DAY*DAY).bind(if success{1i64}else{0}).bind(if success{0i64}else{1}).bind(credits).execute(&mut *tx).await.map_err(db_err)?;
  if success||status>=500 {sqlx::query("INSERT INTO vertice_v2.endpoint_stats VALUES($1,$2,$3,$4,$5) ON CONFLICT(endpoint) DO UPDATE SET ok=vertice_v2.endpoint_stats.ok+EXCLUDED.ok,failed=vertice_v2.endpoint_stats.failed+EXCLUDED.failed,last_status=EXCLUDED.last_status,last_at=EXCLUDED.last_at")
  .bind(endpoint).bind(if success{1i64}else{0}).bind(if success{0i64}else{1}).bind(status as i32).bind(now()).execute(&mut *tx).await.map_err(db_err)?;}
  tx.commit().await.map_err(db_err)?;Ok(())
@@ -408,8 +452,22 @@ async fn status(State(p):State<Arc<Platform>>)->Result<Json<Value>>{
  json!({"endpoint":e.path,"state":state,"ok":r.map(|r|r.get::<i64,_>("ok")).unwrap_or(0),"failed":r.map(|r|r.get::<i64,_>("failed")).unwrap_or(0),"last_at":r.map(|r|r.get::<i64,_>("last_at"))})
  }).collect::<Vec<_>>())))
 }
+#[derive(Deserialize)] struct OwnerCode {code:String}
+async fn activate_owner(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<OwnerCode>)->Result<Json<Value>>{
+ csrf(&p,&h)?;let uid=user(&p,&h).await?;
+ let expected=env("VERTICE_OWNER_SETUP_HASH").ok_or_else(forbidden)?;
+ let expiry=env("VERTICE_OWNER_SETUP_EXPIRES").and_then(|v|v.parse::<i64>().ok()).unwrap_or(0);
+ if now()>=expiry||b.code.len()>128||!bool::from(hash(b.code.trim()).as_bytes().ct_eq(expected.as_bytes())){return Err(forbidden())}
+ let mut tx=p.db.begin().await.map_err(db_err)?;
+ let email:String=sqlx::query_scalar("SELECT email FROM vertice_v2.users WHERE id=$1 AND NOT blocked FOR UPDATE").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
+ if p.owner.is_empty()||email!=p.owner{return Err(forbidden())}
+ let n=sqlx::query("INSERT INTO vertice_v2.owner_activations(user_id,email,code_hash,activated_at) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING").bind(&uid).bind(&email).bind(expected).bind(now()).execute(&mut *tx).await.map_err(db_err)?.rows_affected();
+ if n==0{return Err(err(409,"owner_code_used","Code already used."))}
+ if let Some(t)=cookie(&h,"vrt_session"){sqlx::query("DELETE FROM vertice_v2.sessions WHERE user_id=$1 AND hash<>$2").bind(&uid).bind(hash(&t)).execute(&mut *tx).await.map_err(db_err)?;}
+ tx.commit().await.map_err(db_err)?;Ok(Json(json!({"ok":true})))
+}
 async fn require_admin(p:&Platform,h:&HeaderMap)->Result<String>{
- let uid=user(p,h).await?;let allowed:bool=sqlx::query_scalar("SELECT verified AND google_sub IS NOT NULL AND email=$2 FROM vertice_v2.users WHERE id=$1").bind(&uid).bind(&p.owner).fetch_one(&p.db).await.map_err(db_err)?;
+ let uid=user(p,h).await?;let allowed:bool=sqlx::query_scalar("SELECT email=$2 AND (verified OR EXISTS(SELECT 1 FROM vertice_v2.owner_activations a WHERE a.user_id=users.id AND a.email=users.email)) FROM vertice_v2.users WHERE id=$1").bind(&uid).bind(&p.owner).fetch_one(&p.db).await.map_err(db_err)?;
  if !allowed||p.owner.is_empty(){return Err(forbidden())} Ok(uid)
 }
 async fn admin(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
@@ -490,16 +548,17 @@ async fn opencode(State(p):State<Arc<Platform>>)->Json<Value>{
  Json(json!({"$schema":"https://opencode.ai/config.json","provider":{"vertice":{"name":"Vértice","npm":"@ai-sdk/openai-compatible","options":{"baseURL":format!("{}/v1",p.origin),"apiKey":"{env:VERTICE_API_KEY}"},"models":{}}}}))
 }
 async fn page()->Response{let mut r=axum::response::Html(include_str!("../public/v2/index.html")).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));r}
-async fn css()->Response{([(header::CONTENT_TYPE,"text/css; charset=utf-8")],include_str!("../public/v2/app.css")).into_response()}
-async fn js()->Response{([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../public/v2/app.js")).into_response()}
+async fn font_css()->Response{([(header::CONTENT_TYPE,"text/css; charset=utf-8"),(header::CACHE_CONTROL,"public, max-age=86400")],include_str!("../public/v2/font.css")).into_response()}
+async fn css()->Response{([(header::CONTENT_TYPE,"text/css; charset=utf-8"),(header::CACHE_CONTROL,"public, max-age=3600")],include_str!("../public/v2/app.css")).into_response()}
+async fn js()->Response{([(header::CONTENT_TYPE,"text/javascript; charset=utf-8"),(header::CACHE_CONTROL,"public, max-age=3600")],include_str!("../public/v2/app.js")).into_response()}
 pub fn router(p:Arc<Platform>)->Router<Arc<AppState>>{
  let mut generic=Router::new();
  for e in endpoints().into_iter().filter(|e|!["/v1/models","/v1/chat/completions"].contains(&e.path)){generic=if e.method=="GET"{generic.route(e.path,get(general))}else{generic.route(e.path,post(general))};}
  let api=Router::<Arc<AppState>>::new().route("/v1/models",get(super::models_endpoint)).route("/v1/chat/completions",post(super::chat_completions_endpoint)).merge(generic.with_state::<Arc<AppState>>(p.clone())).route_layer(middleware::from_fn_with_state(p.clone(),gate));
  let mut pages=Router::new();
- for route in ["/","/home","/docs","/apis","/pricing","/status","/changelog","/terms","/privacy","/login","/register","/forgot-password","/reset-password","/verify-email","/dashboard","/playground","/dashboard/{*page}","/admin","/admin/{*page}"]{pages=pages.route(route,get(page));}
- pages=pages.route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/opencode.json",get(opencode)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/cancel-subscription",post(cancel_subscription)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
- api.merge(pages.with_state::<Arc<AppState>>(p))
+ for route in ["/","/home","/docs","/apis","/models","/pricing","/status","/changelog","/terms","/privacy","/login","/register","/forgot-password","/reset-password","/verify-email","/dashboard","/playground","/dashboard/{*page}","/admin","/admin/{*page}"]{pages=pages.route(route,get(page));}
+ pages=pages.route("/v2/font.css",get(font_css)).route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/opencode.json",get(opencode)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/usage",get(usage)).route("/account/owner/activate",post(activate_owner)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/cancel-subscription",post(cancel_subscription)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
+ api.merge(pages.with_state::<Arc<AppState>>(p)).route("/catalog/models",get(public_models))
 }
 #[cfg(test)]
 mod tests {
