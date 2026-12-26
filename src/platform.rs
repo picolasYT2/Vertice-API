@@ -44,7 +44,7 @@ impl Platform {
   let worker=p.clone(); tokio::spawn(async move {loop{
    tokio::time::sleep(Duration::from_secs(60)).await;
    if let Ok(rows)=sqlx::query("SELECT id FROM vertice_v2.reservations WHERE expires_at < $1 LIMIT 100").bind(now()).fetch_all(&worker.db).await {
-    for r in rows {let _=settle(&worker,&r.get::<String,_>("id"),false,503).await;}
+    for r in rows {let _=settle(&worker,&r.get::<String,_>("id"),false,503,None).await;}
    }
    let _=sqlx::query("DELETE FROM vertice_v2.sessions WHERE expires_at < $1").bind(now()).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.email_tokens WHERE expires_at < $1").bind(now()).execute(&worker.db).await;
@@ -147,10 +147,10 @@ async fn public_models(State(state):State<Arc<AppState>>)->Response{
 async fn usage(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
  let uid=user(&p,&h).await?;
  let day=now()/DAY*DAY;let from=day-6*DAY;
- let rows=sqlx::query("SELECT day,ok,failed,credits FROM vertice_v2.usage_daily WHERE user_id=$1 AND day >= $2 ORDER BY day").bind(&uid).bind(from).fetch_all(&p.db).await.map_err(db_err)?;
+ let rows=sqlx::query("SELECT day,ok,failed,credits,latency_sum_ms,latency_samples FROM vertice_v2.usage_daily WHERE user_id=$1 AND day >= $2 ORDER BY day").bind(&uid).bind(from).fetch_all(&p.db).await.map_err(db_err)?;
  let started:Option<i64>=sqlx::query_scalar("SELECT MIN(day) FROM vertice_v2.usage_daily WHERE user_id=$1").bind(&uid).fetch_one(&p.db).await.map_err(db_err)?;
  let history:Vec<_>=(0..7).map(|i|{let d=from+i*DAY;let r=rows.iter().find(|r|r.get::<i64,_>("day")==d);
- json!({"day":d,"ok":r.map(|r|r.get::<i64,_>("ok")).unwrap_or(0),"failed":r.map(|r|r.get::<i64,_>("failed")).unwrap_or(0),"credits":r.map(|r|r.get::<i64,_>("credits")).unwrap_or(0)})}).collect();
+ json!({"day":d,"ok":r.map(|r|r.get::<i64,_>("ok")).unwrap_or(0),"failed":r.map(|r|r.get::<i64,_>("failed")).unwrap_or(0),"credits":r.map(|r|r.get::<i64,_>("credits")).unwrap_or(0),"latency_sum_ms":r.map(|r|r.get::<i64,_>("latency_sum_ms")).unwrap_or(0),"latency_samples":r.map(|r|r.get::<i64,_>("latency_samples")).unwrap_or(0)})}).collect();
  Ok(Json(json!({"days":history,"first_recorded":started})))
 }
 
@@ -249,7 +249,7 @@ async fn reserve(p:&Platform,uid:&str,e:&Endpoint)->Result<String>{
  sqlx::query("UPDATE vertice_v2.users SET daily=daily-$2,bank=bank-$3 WHERE id=$1").bind(uid).bind(daily).bind(bank).execute(&mut *tx).await.map_err(db_err)?;
  let rid=id();sqlx::query("INSERT INTO vertice_v2.reservations VALUES($1,$2,$3,$4,$5,$6,$7,$8)").bind(&rid).bind(uid).bind(e.path).bind(b.cycle).bind(daily).bind(bank).bind(json!(bonuses)).bind(now()+15*60).execute(&mut *tx).await.map_err(db_err)?;tx.commit().await.map_err(db_err)?;Ok(rid)
 }
-async fn settle(p:&Platform,rid:&str,success:bool,status:u16)->Result<()>{
+async fn settle(p:&Platform,rid:&str,success:bool,status:u16,elapsed_ms:Option<i64>)->Result<()>{
  let mut tx=p.db.begin().await.map_err(db_err)?;
  // Lock user first in every balance transaction; reservation creation and settlement share ordering.
  let uid:Option<String>=sqlx::query_scalar("SELECT user_id FROM vertice_v2.reservations WHERE id=$1").bind(rid).fetch_optional(&mut *tx).await.map_err(db_err)?;
@@ -273,7 +273,8 @@ async fn settle(p:&Platform,rid:&str,success:bool,status:u16)->Result<()>{
  }
  let bonus_spent:Vec<BonusSpend>=serde_json::from_value(r.get("bonuses")).map_err(|_|unavailable())?;
  let credits=if success{day+bank+bonus_spent.iter().map(|b|b.amount).sum::<i64>()}else{0};
- sqlx::query("INSERT INTO vertice_v2.usage_daily(user_id,day,ok,failed,credits) VALUES($1,$2,$3,$4,$5) ON CONFLICT(user_id,day) DO UPDATE SET ok=vertice_v2.usage_daily.ok+EXCLUDED.ok,failed=vertice_v2.usage_daily.failed+EXCLUDED.failed,credits=vertice_v2.usage_daily.credits+EXCLUDED.credits").bind(&uid).bind(now()/DAY*DAY).bind(if success{1i64}else{0}).bind(if success{0i64}else{1}).bind(credits).execute(&mut *tx).await.map_err(db_err)?;
+ let measured=elapsed_ms.filter(|_|success);
+ sqlx::query("INSERT INTO vertice_v2.usage_daily(user_id,day,ok,failed,credits,latency_sum_ms,latency_samples) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_id,day) DO UPDATE SET ok=vertice_v2.usage_daily.ok+EXCLUDED.ok,failed=vertice_v2.usage_daily.failed+EXCLUDED.failed,credits=vertice_v2.usage_daily.credits+EXCLUDED.credits,latency_sum_ms=vertice_v2.usage_daily.latency_sum_ms+EXCLUDED.latency_sum_ms,latency_samples=vertice_v2.usage_daily.latency_samples+EXCLUDED.latency_samples").bind(&uid).bind(now()/DAY*DAY).bind(if success{1i64}else{0}).bind(if success{0i64}else{1}).bind(credits).bind(measured.unwrap_or(0)).bind(if measured.is_some(){1i64}else{0}).execute(&mut *tx).await.map_err(db_err)?;
  if success||status>=500 {sqlx::query("INSERT INTO vertice_v2.endpoint_stats VALUES($1,$2,$3,$4,$5) ON CONFLICT(endpoint) DO UPDATE SET ok=vertice_v2.endpoint_stats.ok+EXCLUDED.ok,failed=vertice_v2.endpoint_stats.failed+EXCLUDED.failed,last_status=EXCLUDED.last_status,last_at=EXCLUDED.last_at")
  .bind(endpoint).bind(if success{1i64}else{0}).bind(if success{0i64}else{1}).bind(status as i32).bind(now()).execute(&mut *tx).await.map_err(db_err)?;}
  tx.commit().await.map_err(db_err)?;Ok(())
@@ -291,15 +292,16 @@ async fn gate(State(p):State<Arc<Platform>>,req:Request,next:Next)->Response{
  let uid:String=r.get("user_id");
  let permit=tokio::time::timeout(Duration::from_secs(25),p.queue.clone().acquire_owned()).await.map_err(|_|err(503,"queue_busy","Processing queue is busy; retry later."))?.map_err(|_|unavailable())?;
  let rid=reserve(&p,&uid,&e).await?;
- let mut response=match tokio::time::timeout(Duration::from_secs(180),next.run(req)).await{Ok(r)=>r,Err(_)=>{settle(&p,&rid,false,504).await?;return Err(err(504,"timeout","Request timed out."))}};
+ let started=std::time::Instant::now();
+ let mut response=match tokio::time::timeout(Duration::from_secs(180),next.run(req)).await{Ok(r)=>r,Err(_)=>{settle(&p,&rid,false,504,None).await?;return Err(err(504,"timeout","Request timed out."))}};
  let status=response.status();let sse=response.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).is_some_and(|v|v.starts_with("text/event-stream"));
  if status.is_success()&&sse{
  let mut stream=std::mem::replace(response.body_mut(),Body::empty()).into_data_stream();let (tx,rx)=tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes,std::io::Error>>(16);
  tokio::spawn(async move {let _permit=permit;let mut observer=super::dashboard::SseObserver::new();let result=tokio::time::timeout(Duration::from_secs(180),async{
  while let Some(item)=stream.next().await{let chunk=item.map_err(|_|())?;observer.feed(&chunk,||{});tx.send(Ok(chunk)).await.map_err(|_|())?;}Ok::<(),()>(())
- }).await;observer.finish();let ok=matches!(result,Ok(Ok(())))&&observer.outcome()=="ok";let _=settle(&p,&rid,ok,if ok{200}else{502}).await;});
+ }).await;observer.finish();let ok=matches!(result,Ok(Ok(())))&&observer.outcome()=="ok";let _=settle(&p,&rid,ok,if ok{200}else{502},Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64)).await;});
  *response.body_mut()=Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
- }else{settle(&p,&rid,status.is_success(),status.as_u16()).await?;drop(permit);}
+ }else{settle(&p,&rid,status.is_success(),status.as_u16(),Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64)).await?;drop(permit);}
  Ok(response)
  }
  match run(p,req,next).await{Ok(r)=>r,Err(e)=>e.into_response()}
