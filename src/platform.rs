@@ -46,6 +46,9 @@ impl Platform {
     for r in rows {let _=settle(&worker,&r.get::<String,_>("id"),false,503).await;}
    }
    let _=sqlx::query("DELETE FROM vertice_v2.sessions WHERE expires_at < $1").bind(now()).execute(&worker.db).await;
+   let _=sqlx::query("DELETE FROM vertice_v2.email_tokens WHERE expires_at < $1").bind(now()).execute(&worker.db).await;
+   let _=sqlx::query("DELETE FROM vertice_v2.mail_outbox WHERE created_at < $1 OR attempts >= 5").bind(now()-7*DAY).execute(&worker.db).await;
+   if mail_configured(){let _=deliver_outbox(&worker).await;}
    let _=sqlx::query("DELETE FROM vertice_v2.login_attempts WHERE reset_at < $1").bind(now()).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.errors WHERE occurred_at < $1").bind(now()-30*DAY).execute(&worker.db).await;
   }});
@@ -61,29 +64,46 @@ fn endpoints()->Vec<Endpoint> {
  add!("POST","/v1/chat/completions","ai",1,"Chat completions",json!({"model":"","messages":[{"role":"user","content":"Hola"}],"stream":false}),None);
  add!("POST","/v1/images/generations","ai",10,"Image generation",json!({"prompt":"Landscape"}),Some("VERTICE_IMAGE_URL"));
  add!("POST","/v1/audio/speech","ai",4,"Speech",json!({"input":"Hola"}),Some("VERTICE_SPEECH_URL"));
+ add!("POST","/v1/responses","ai",1,"Responses",json!({"model":"","input":"Hola"}),Some("VERTICE_RESPONSES_URL"));
+ add!("POST","/v1/embeddings","ai",1,"Embeddings",json!({"model":"","input":"Hola"}),Some("VERTICE_EMBEDDINGS_URL"));
+ add!("POST","/v1/images/edits","ai",10,"Image edits",json!({"image_base64":"","prompt":""}),Some("VERTICE_IMAGE_URL"));
+ add!("POST","/v1/audio/transcriptions","ai",4,"Audio transcription",json!({"audio_base64":""}),Some("VERTICE_SPEECH_URL"));
  for (path,title) in [("/v1/download/youtube","YouTube"),("/v1/download/tiktok","TikTok"),("/v1/download/instagram","Instagram"),("/v1/download/facebook","Facebook"),("/v1/download/twitter","X"),("/v1/download/pinterest","Pinterest"),("/v1/download/soundcloud","SoundCloud"),("/v1/download/reddit","Reddit")]{
- v.push(Endpoint{method:"GET",path,category:"download",cost:if title=="YouTube"{3}else{2},title,example:json!({"url":""}),provider:Some("VERTICE_DOWNLOAD_URL")});}
+ v.push(Endpoint{method:"GET",path,category:"download",cost:if title=="YouTube"{3}else{2},title,example:json!({"url":"","authorized":"true"}),provider:Some("VERTICE_DOWNLOAD_URL")});}
  add!("POST","/v1/alight-motion/validate","alight-motion",1,"Validate exported XML",json!({"xml":"<scene title=\"Example\"/>"}),None);
  add!("POST","/v1/alight-motion/metadata","alight-motion",1,"Exported project metadata",json!({"xml":"<scene title=\"Example\"/>"}),None);
+ add!("POST","/v1/alight-motion/process","alight-motion",5,"Process authorized export",json!({"xml":"<scene/>"}),Some("VERTICE_ALIGHT_URL"));
  add!("GET","/v1/search/github","search",1,"GitHub repositories",json!({"q":"rust axum"}),None);
- for (path,title) in [("/v1/search/web","Web"),("/v1/search/images","Images"),("/v1/search/youtube","Videos"),("/v1/search/music","Music"),("/v1/search/news","News")]{v.push(Endpoint{method:"GET",path,category:"search",cost:1,title,example:json!({"q":""}),provider:Some("VERTICE_SEARCH_URL")});}
+ for (path,title) in [("/v1/search/web","Web"),("/v1/search/images","Images"),("/v1/search/youtube","Videos"),("/v1/search/music","Music"),("/v1/search/news","News"),("/v1/search/anime","Anime"),("/v1/search/movies","Movies")]{v.push(Endpoint{method:"GET",path,category:"search",cost:1,title,example:json!({"q":""}),provider:Some("VERTICE_SEARCH_URL")});}
  add!("POST","/v1/canvas/banner","canvas",2,"Text banner",json!({"text":"Vértice"}),None);
  add!("POST","/v1/canvas/quote","canvas",1,"Quote card",json!({"text":"Build more."}),None);
+ for (path,title) in [("/v1/canvas/welcome","Welcome card"),("/v1/canvas/profile","Profile card"),("/v1/canvas/thumbnail","Text thumbnail"),("/v1/canvas/meme","Text meme"),("/v1/canvas/rankcard","Rank card")]{
+ v.push(Endpoint{method:"POST",path,category:"canvas",cost:2,title,example:json!({"text":"Byte"}),provider:None});}
+ add!("POST","/v1/canvas/gradient","canvas",1,"Gradient",json!({"first":"#101112","second":"#c9cacb"}),None);
  add!("POST","/v1/tools/qrcode","tools",1,"QR code",json!({"text":"https://example.com"}),None);
  add!("POST","/v1/tools/translate","tools",2,"Translate",json!({"text":"Hola","target":"en"}),Some("VERTICE_TRANSLATE_URL"));
+ for (path,title,cost) in [("/v1/tools/ocr","OCR",3),("/v1/tools/removebg","Remove background",5),("/v1/tools/resize","Resize image",1),("/v1/tools/compress","Compress file",2),("/v1/tools/convert","Convert file",2)]{
+ v.push(Endpoint{method:"POST",path,category:"tools",cost,title,example:json!({"base64":""}),provider:Some("VERTICE_TOOLS_URL")});}
  add!("POST","/v1/media/audio/info","media",1,"WAV metadata",json!({"base64":""}),None);
  add!("POST","/v1/media/video/compress","media",10,"Video compression",json!({"base64":""}),Some("VERTICE_MEDIA_URL"));
+ for (path,title,cost) in [("/v1/media/audio/extract","Extract audio",3),("/v1/media/audio/convert","Audio conversion",3),("/v1/media/video/trim","Trim video",5),("/v1/media/video/gif","Video to GIF",5),("/v1/media/audio/normalize","Normalize audio",3)]{
+ v.push(Endpoint{method:"POST",path,category:"media",cost,title,example:json!({"base64":""}),provider:Some("VERTICE_MEDIA_URL")});}
  add!("GET","/v1/random/uuid","random",1,"Random UUID",json!({}),None);
  add!("GET","/v1/random/number","random",1,"Random number",json!({"max":"100"}),None);
+ add!("GET","/v1/random/joke","random",1,"Developer joke",json!({}),None);
+ add!("GET","/v1/random/fact","random",1,"Developer fact",json!({}),None);
+ add!("GET","/v1/random/quote","random",1,"Original developer quote",json!({}),None);
  add!("POST","/v1/dev/json/format","dev",1,"Format JSON",json!({"text":"{\"name\":\"Byte\"}"}),None);
  add!("POST","/v1/dev/json/validate","dev",1,"Validate JSON",json!({"text":"{}"}),None);
  add!("POST","/v1/dev/base64/encode","dev",1,"Base64 encode",json!({"text":"Byte"}),None);
  add!("POST","/v1/dev/base64/decode","dev",1,"Base64 decode",json!({"text":"Qnl0ZQ=="}),None);
  add!("POST","/v1/dev/hash","dev",1,"SHA-256",json!({"text":"Byte"}),None);
  add!("POST","/v1/dev/regex/test","dev",1,"Regex test",json!({"pattern":"^Byte$","text":"Byte"}),None);
+ add!("GET","/v1/dev/github/repository","dev",1,"Repository details",json!({"owner":"tokio-rs","repo":"axum"}),None);
+ add!("GET","/v1/dev/npm/package","dev",1,"NPM package",json!({"name":"react"}),None);
  v
 }
-fn configured(e:&Endpoint)->bool {e.provider.is_none_or(|k|std::env::var(k).ok().is_some_and(|v| !v.is_empty()))}
+fn configured(e:&Endpoint)->bool {e.provider.is_none_or(|k|std::env::var(k).ok().is_some_and(|v| !v.is_empty()))||(e.path=="/v1/download/tiktok"&&env("VERTICE_GHOST_BASE_URL").is_some())}
 async fn catalog(State(p):State<Arc<Platform>>)->Result<Json<Value>> {
  let rows=sqlx::query("SELECT * FROM vertice_v2.endpoint_settings").fetch_all(&p.db).await.map_err(db_err)?;
  Ok(Json(json!({"categories":CATEGORIES,"endpoints":endpoints().iter().map(|e|{
@@ -150,12 +170,12 @@ async fn refresh(tx:&mut Transaction<'_,Postgres>,uid:&str,start:bool)->Result<B
 }
 async fn me(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
  let uid=user(&p,&h).await?;let mut tx=p.db.begin().await.map_err(db_err)?;let b=refresh(&mut tx,&uid,false).await?;
- let r=sqlx::query("SELECT name,email,verified,premium_until FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
+ let r=sqlx::query("SELECT name,email,verified,premium_until,google_sub FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
  let bonus:i64=sqlx::query_scalar("SELECT COALESCE(SUM(balance),0)::bigint FROM vertice_v2.bonus WHERE user_id=$1 AND expires_at>$2").bind(&uid).bind(now()).fetch_one(&mut *tx).await.map_err(db_err)?;
  let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM vertice_v2.users WHERE referred_by=$1 AND rewarded").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
  tx.commit().await.map_err(db_err)?;
  let email:String=r.get("email");let verified:bool=r.get("verified");
- Ok(Json(json!({"id":uid,"name":r.get::<String,_>("name"),"email":email,"verified":verified,"admin":verified&&!p.owner.is_empty()&&email==p.owner,"premium":b.premium,"premium_until":r.get::<i64,_>("premium_until"),"daily":b.daily,"bank":b.bank,"bonus":bonus,"next_reset":if b.cycle==0{0}else{b.cycle+DAY},"referrals":count,"paypal_configured":paypal_configured(),"google_configured":google_configured(),"ad_url":if b.premium{None}else{env("VERTICE_ADSTERRA_IFRAME_URL").filter(|u|u.starts_with("https://"))},"interstitial_url":if b.premium{None}else{env("VERTICE_ADSTERRA_INTERSTITIAL_URL").filter(|u|u.starts_with("https://"))}})))
+ Ok(Json(json!({"id":uid,"name":r.get::<String,_>("name"),"email":email,"verified":verified,"admin":verified&&r.get::<Option<String>,_>("google_sub").is_some()&&!p.owner.is_empty()&&email==p.owner,"premium":b.premium,"premium_until":r.get::<i64,_>("premium_until"),"daily":b.daily,"bank":b.bank,"bonus":bonus,"next_reset":if b.cycle==0{0}else{b.cycle+DAY},"referrals":count,"paypal_configured":paypal_configured(),"google_configured":google_configured(),"mail_configured":mail_configured(),"ad_url":if b.premium{None}else{env("VERTICE_ADSTERRA_IFRAME_URL").filter(|u|u.starts_with("https://"))},"interstitial_url":if b.premium{None}else{env("VERTICE_ADSTERRA_INTERSTITIAL_URL").filter(|u|u.starts_with("https://"))}})))
 }
 #[derive(Deserialize)] struct NewKey {name:String,scopes:Vec<String>}
 async fn keys(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
@@ -205,7 +225,7 @@ async fn settle(p:&Platform,rid:&str,success:bool,status:u16)->Result<()>{
  let updated=sqlx::query("UPDATE vertice_v2.users SET successes=successes+1 WHERE id=$1 RETURNING referred_by,verified,rewarded,successes").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
  if updated.get::<bool,_>("verified")&&!updated.get::<bool,_>("rewarded")&&updated.get::<i64,_>("successes")>=3 {
  if let Some(referrer)=updated.get::<Option<String>,_>("referred_by"){
- for (who,amount) in [(&uid,100i64),(&referrer,50i64)] {sqlx::query("INSERT INTO vertice_v2.bonus VALUES($1,$2,$3,$4,'referral')").bind(id()).bind(who).bind(amount).bind(now()+30*DAY).execute(&mut *tx).await.map_err(db_err)?;sqlx::query("INSERT INTO vertice_v2.notifications VALUES($1,$2,$3,$4)").bind(id()).bind(who).bind(format!("Referral: +{amount} credits")).bind(now()).execute(&mut *tx).await.map_err(db_err)?;}
+ for (who,amount) in [(&uid,100i64),(&referrer,50i64)] {sqlx::query("INSERT INTO vertice_v2.bonus VALUES($1,$2,$3,$4,'referral')").bind(id()).bind(who).bind(amount).bind(now()+30*DAY).execute(&mut *tx).await.map_err(db_err)?;sqlx::query("INSERT INTO vertice_v2.notifications VALUES($1,$2,$3,$4)").bind(id()).bind(who).bind(format!("Referral: +{amount} credits")).bind(now()).execute(&mut *tx).await.map_err(db_err)?;sqlx::query("INSERT INTO vertice_v2.mail_outbox(id,user_id,subject,body,created_at) VALUES($1,$2,$3,$4,$5)").bind(id()).bind(who).bind("Vértice API · Referral").bind(format!("You received {amount} referral credits, valid for 30 days.")).bind(now()).execute(&mut *tx).await.map_err(db_err)?;}
  sqlx::query("UPDATE vertice_v2.users SET rewarded=true WHERE id=$1").bind(&uid).execute(&mut *tx).await.map_err(db_err)?;
  }}
  }
@@ -264,6 +284,56 @@ async fn google_callback(State(p):State<Arc<Platform>>,h:HeaderMap,Query(q):Quer
  let uid=id();let n=sqlx::query("INSERT INTO vertice_v2.users(id,email,name,google_sub,verified,referred_by,created_at) VALUES($1,$2,$3,$4,true,(SELECT id FROM vertice_v2.users WHERE id=$5 AND NOT blocked),$6) ON CONFLICT DO NOTHING").bind(&uid).bind(email).bind(name).bind(sub).bind(parts[2]).bind(now()).execute(&p.db).await.map_err(db_err)?.rows_affected();
  if n==0{return Err(err(409,"account_exists","Account already exists. Use the original sign-in method."))}uid};
  let mut r=session(&p,&uid).await?;*r.status_mut()=StatusCode::SEE_OTHER;r.headers_mut().insert(header::LOCATION,HeaderValue::from_static("/dashboard"));r.headers_mut().append(header::SET_COOKIE,HeaderValue::from_str(&format!("vrt_oauth=; Path=/account/google; HttpOnly; SameSite=Lax; Max-Age=0{}",secure(&p))).unwrap());Ok(r)
+}
+fn mail_configured()->bool {env("VERTICE_MAIL_URL").is_some()&&env("VERTICE_MAIL_TOKEN").is_some()&&env("VERTICE_MAIL_FROM").is_some()}
+async fn send_mail(p:&Platform,email:&str,subject:&str,body:&str)->Result<()>{
+ let url=env("VERTICE_MAIL_URL").ok_or_else(unavailable)?;let from=env("VERTICE_MAIL_FROM").ok_or_else(unavailable)?;let token=env("VERTICE_MAIL_TOKEN").ok_or_else(unavailable)?;
+ p.http.post(url).bearer_auth(token).json(&json!({"from":from,"to":[email],"subject":subject,"text":body})).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unavailable())?;Ok(())
+}
+async fn deliver_outbox(p:&Platform)->Result<()>{
+ let rows=sqlx::query("SELECT o.id,o.subject,o.body,u.email FROM vertice_v2.mail_outbox o JOIN vertice_v2.users u ON u.id=o.user_id WHERE u.verified AND NOT u.blocked AND o.attempts<5 ORDER BY o.created_at LIMIT 10").fetch_all(&p.db).await.map_err(db_err)?;
+ for r in rows{let oid:String=r.get("id");if send_mail(p,&r.get::<String,_>("email"),&r.get::<String,_>("subject"),&r.get::<String,_>("body")).await.is_ok(){sqlx::query("DELETE FROM vertice_v2.mail_outbox WHERE id=$1").bind(oid).execute(&p.db).await.map_err(db_err)?;}else{sqlx::query("UPDATE vertice_v2.mail_outbox SET attempts=attempts+1 WHERE id=$1").bind(oid).execute(&p.db).await.map_err(db_err)?;}}
+ Ok(())
+}
+async fn issue_email_token(p:&Platform,uid:&str,email:&str,purpose:&str)->Result<()>{
+ if !mail_configured(){return Err(unavailable())}
+ let mut tx=p.db.begin().await.map_err(db_err)?;
+ sqlx::query("SELECT id FROM vertice_v2.users WHERE id=$1 FOR UPDATE").bind(uid).fetch_one(&mut *tx).await.map_err(db_err)?;
+ let recent:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM vertice_v2.email_tokens WHERE user_id=$1 AND purpose=$2 AND expires_at>$3)").bind(uid).bind(purpose).bind(now()+25*60).fetch_one(&mut *tx).await.map_err(db_err)?;
+ if recent{return Ok(())}
+ let t=token();sqlx::query("DELETE FROM vertice_v2.email_tokens WHERE user_id=$1 AND purpose=$2").bind(uid).bind(purpose).execute(&mut *tx).await.map_err(db_err)?;
+ sqlx::query("INSERT INTO vertice_v2.email_tokens VALUES($1,$2,$3,$4)").bind(hash(&t)).bind(uid).bind(purpose).bind(now()+30*60).execute(&mut *tx).await.map_err(db_err)?;
+ tx.commit().await.map_err(db_err)?;
+ let page=if purpose=="reset"{"reset-password"}else{"verify-email"};
+ let result=send_mail(p,email,"Vértice API", &format!("Open {}/{page}#token={t} within 30 minutes. Ignore if you did not request this.",p.origin)).await;
+ if result.is_err(){let _=sqlx::query("DELETE FROM vertice_v2.email_tokens WHERE hash=$1").bind(hash(&t)).execute(&p.db).await;}result
+}
+#[derive(Deserialize)] struct EmailRequest {email:String}
+async fn forgot(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<EmailRequest>)->Result<Json<Value>>{
+ csrf(&p,&h)?;if !mail_configured(){return Err(unavailable())}
+ let email=b.email.trim().to_lowercase();if email.len()>254{return Ok(Json(json!({"ok":true})))}
+ if let Some(uid)=sqlx::query_scalar::<_,String>("SELECT id FROM vertice_v2.users WHERE email=$1 AND password_hash IS NOT NULL AND NOT blocked").bind(&email).fetch_optional(&p.db).await.map_err(db_err)?{let _=issue_email_token(&p,&uid,&email,"reset").await;}
+ Ok(Json(json!({"ok":true})))
+}
+async fn request_verify(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
+ csrf(&p,&h)?;let uid=user(&p,&h).await?;let r=sqlx::query("SELECT email,verified FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&p.db).await.map_err(db_err)?;
+ if !r.get::<bool,_>("verified"){issue_email_token(&p,&uid,&r.get::<String,_>("email"),"verify").await?;}
+ Ok(Json(json!({"ok":true})))
+}
+#[derive(Deserialize)] struct EmailToken {token:String,password:Option<String>}
+async fn confirm_email(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<EmailToken>)->Result<Json<Value>> {
+ csrf(&p,&h)?;if b.token.len()!=64{return Err(unauthorized())}
+ let hd=hash(&b.token);let mut tx=p.db.begin().await.map_err(db_err)?;
+ let row=sqlx::query("DELETE FROM vertice_v2.email_tokens WHERE hash=$1 AND expires_at>$2 RETURNING user_id,purpose").bind(&hd).bind(now()).fetch_optional(&mut *tx).await.map_err(db_err)?.ok_or_else(unauthorized)?;
+ let uid:String=row.get("user_id");let purpose:String=row.get("purpose");
+ if purpose=="reset"{
+ let password=b.password.filter(|v|v.len()>=10&&v.len()<=256).ok_or_else(||bad("Password must have 10–256 characters"))?;
+ let permit=p.auth_queue.clone().try_acquire_owned().map_err(|_|err(503,"busy","Try again shortly."))?;
+ let hashed=tokio::task::spawn_blocking(move||{let _permit=permit;Argon2::default().hash_password(password.as_bytes(),&SaltString::generate(&mut OsRng)).map(|x|x.to_string()).map_err(|_|unavailable())}).await.map_err(|_|unavailable())??;
+ sqlx::query("UPDATE vertice_v2.users SET password_hash=$2,verified=true WHERE id=$1 AND NOT blocked AND password_hash IS NOT NULL").bind(&uid).bind(hashed).execute(&mut *tx).await.map_err(db_err)?;
+ sqlx::query("DELETE FROM vertice_v2.sessions WHERE user_id=$1").bind(&uid).execute(&mut *tx).await.map_err(db_err)?;
+ }else if purpose=="verify"{sqlx::query("UPDATE vertice_v2.users SET verified=true WHERE id=$1 AND NOT blocked").bind(&uid).execute(&mut *tx).await.map_err(db_err)?;}else{return Err(unauthorized())}
+ tx.commit().await.map_err(db_err)?;Ok(Json(json!({"ok":true})))
 }
 fn paypal_configured()->bool {["PAYPAL_CLIENT_ID","PAYPAL_CLIENT_SECRET","PAYPAL_PLAN_ID","PAYPAL_WEBHOOK_ID"].iter().all(|k|env(k).is_some())}
 fn paypal_base()->&'static str {if std::env::var("PAYPAL_MODE").as_deref()==Ok("live"){"https://api-m.paypal.com"}else{"https://api-m.sandbox.paypal.com"}}
@@ -326,7 +396,7 @@ async fn status(State(p):State<Arc<Platform>>)->Result<Json<Value>>{
  }).collect::<Vec<_>>())))
 }
 async fn require_admin(p:&Platform,h:&HeaderMap)->Result<String>{
- let uid=user(p,h).await?;let allowed:bool=sqlx::query_scalar("SELECT verified AND email=$2 FROM vertice_v2.users WHERE id=$1").bind(&uid).bind(&p.owner).fetch_one(&p.db).await.map_err(db_err)?;
+ let uid=user(p,h).await?;let allowed:bool=sqlx::query_scalar("SELECT verified AND google_sub IS NOT NULL AND email=$2 FROM vertice_v2.users WHERE id=$1").bind(&uid).bind(&p.owner).fetch_one(&p.db).await.map_err(db_err)?;
  if !allowed||p.owner.is_empty(){return Err(forbidden())} Ok(uid)
 }
 async fn admin(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
@@ -360,25 +430,39 @@ async fn general(State(p):State<Arc<Platform>>,req:Request)->Result<Json<Value>>
  let e=endpoints().into_iter().find(|e|e.path==path).ok_or_else(||err(404,"not_found","Endpoint not found"))?;
  if let Some(provider)=e.provider{
  if e.category=="download" {
+ if data["authorized"]!=true && data["authorized"]!="true"{return Err(bad("Confirm that you own or have authorization to download this content: authorized=true."))}
  let target=url::Url::parse(val(&data,"url")?).map_err(|_|bad("Invalid media URL"))?;
  if target.scheme()!="https"||!target.username().is_empty()||target.password().is_some(){return Err(bad("Use a public HTTPS media URL."))}
  let hosts:&[&str]=match path.as_str(){"/v1/download/youtube"=>&["youtube.com","youtu.be"],"/v1/download/tiktok"=>&["tiktok.com"],"/v1/download/instagram"=>&["instagram.com"],"/v1/download/facebook"=>&["facebook.com","fb.watch"],"/v1/download/twitter"=>&["x.com","twitter.com"],"/v1/download/pinterest"=>&["pinterest.com","pin.it"],"/v1/download/soundcloud"=>&["soundcloud.com"],"/v1/download/reddit"=>&["reddit.com","redd.it"],_=>&[]};
  if !target.host_str().is_some_and(|h|hosts.iter().any(|x|h==*x||h.ends_with(&format!(".{x}")))){return Err(bad("URL does not belong to the requested platform."))}
  }
+ if path=="/v1/download/tiktok"&&env(provider).is_none(){
+ let base=env("VERTICE_GHOST_BASE_URL").ok_or_else(unavailable)?;let base=url::Url::parse(&base).map_err(|_|unavailable())?;
+ if base.scheme()!="https"||base.host_str().is_none(){return Err(unavailable())}
+ let endpoint=base.join("/api/download/tiktok").map_err(|_|unavailable())?;
+ let r=p.http.get(endpoint).query(&[("url",val(&data,"url")?)]).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|err(502,"provider_error","Ghost API unavailable"))?.json::<Value>().await.map_err(|_|unavailable())?;
+ let link=r["video"].as_str().and_then(|s|url::Url::parse(s).ok()).filter(|u|u.scheme()=="https").ok_or_else(||err(502,"provider_error","No authorized media link returned"))?;
+ return Ok(Json(json!({"platform":"tiktok","video_url":link.as_str(),"author":r["author"],"description":r["description"]})))
+ }
  let url=env(provider).ok_or_else(unavailable)?;
  let mut r=p.http.post(url).json(&json!({"endpoint":path,"parameters":data}));
  if let Some(k)=env(&format!("{provider}_KEY")){r=r.bearer_auth(k);}
  let r=r.send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|err(502,"provider_error","Provider rejected the request"))?;
- let value=r.json::<Value>().await.map_err(|_|err(502,"provider_error","Invalid provider response"))?;
- if value.get("error").is_some_and(|v|!v.is_null()){return Err(err(502,"provider_error","Provider returned an error"))}
+ let mut bytes=Vec::new();let mut stream=r.bytes_stream();while let Some(chunk)=stream.next().await{let chunk=chunk.map_err(|_|unavailable())?;if bytes.len()+chunk.len()>4*1024*1024{return Err(err(502,"provider_error","Provider response too large"))}bytes.extend_from_slice(&chunk);}
+ let value:Value=serde_json::from_slice(&bytes).map_err(|_|err(502,"provider_error","Invalid provider response"))?;
+ if value.get("error").is_some_and(|v|!v.is_null())||value.get("ok")==Some(&Value::Bool(false))||value.get("success")==Some(&Value::Bool(false)){return Err(err(502,"provider_error","Provider returned an error"))}
  return Ok(Json(value))
  }
  let out=match path.as_str(){
  "/v1/tools/qrcode"=>{let qr=qrcode::QrCode::new(val(&data,"text")?.as_bytes()).map_err(|_|bad("Content is too long for QR code"))?;json!({"svg":qr.render::<qrcode::render::svg::Color>().min_dimensions(256,256).build()})},
- "/v1/canvas/banner"|"/v1/canvas/quote"=>{let s=val(&data,"text")?;if s.chars().count()>48{return Err(bad("Maximum 48 characters"))}json!({"svg":format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630"><rect width="1200" height="630" fill="#101010"/><rect x="40" y="40" width="1120" height="550" rx="12" stroke="#555" fill="none"/><text x="600" y="320" fill="white" text-anchor="middle" font-family="sans-serif" font-size="40">{}</text></svg>"##,xml_escape(s))})},
+ "/v1/canvas/banner"|"/v1/canvas/quote"|"/v1/canvas/welcome"|"/v1/canvas/profile"|"/v1/canvas/thumbnail"|"/v1/canvas/meme"|"/v1/canvas/rankcard"=>{let s=val(&data,"text")?;if s.chars().count()>48{return Err(bad("Maximum 48 characters"))}json!({"svg":format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630"><rect width="1200" height="630" fill="#101010"/><rect x="40" y="40" width="1120" height="550" rx="12" stroke="#555" fill="none"/><text x="600" y="320" fill="white" text-anchor="middle" font-family="sans-serif" font-size="40">{}</text></svg>"##,xml_escape(s))})},
  "/v1/alight-motion/validate"|"/v1/alight-motion/metadata"=>{let xml=val(&data,"xml")?;let doc=roxmltree::Document::parse(xml).map_err(|_|bad("Invalid exported XML; encrypted or proprietary format not supported"))?;let root=doc.root_element();json!({"valid_xml":true,"root":root.tag_name().name(),"element_count":doc.descendants().filter(|n|n.is_element()).count(),"attributes":root.attributes().map(|a|(a.name(),a.value())).collect::<HashMap<_,_>>()})},
  "/v1/search/github"=>{let q=val(&data,"q")?;if q.trim().is_empty()||q.len()>200{return Err(bad("Invalid query"))}let r=p.http.get("https://api.github.com/search/repositories").query(&[("q",q),("per_page","10")]).header("User-Agent","Vertice-API/2.0").send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|err(502,"provider_error","GitHub unavailable"))?.json::<Value>().await.map_err(|_|unavailable())?;json!({"items":r["items"].as_array().map(|a|a.iter().map(|x|json!({"name":x["full_name"],"url":x["html_url"],"description":x["description"],"stars":x["stargazers_count"]})).collect::<Vec<_>>()).unwrap_or_default()})},
  "/v1/media/audio/info"=>{let b=STANDARD.decode(val(&data,"base64")?).map_err(|_|bad("Invalid base64"))?;if b.len()<12||&b[..4]!=b"RIFF"||&b[8..12]!=b"WAVE"{return Err(bad("Expected WAV file"))}let mut pos=12;let mut format=None;let mut size=None;while pos+8<=b.len(){let n=u32::from_le_bytes(b[pos+4..pos+8].try_into().unwrap()) as usize;let start=pos+8;if n>b.len()-start{return Err(bad("Invalid WAV chunk"))}if &b[pos..pos+4]==b"fmt "&&n>=16{format=Some((u16::from_le_bytes(b[start+2..start+4].try_into().unwrap()),u32::from_le_bytes(b[start+4..start+8].try_into().unwrap()),u32::from_le_bytes(b[start+8..start+12].try_into().unwrap())))}if &b[pos..pos+4]==b"data"{size=Some(n)}pos=start+n+(n%2);}let (channels,rate,byte_rate)=format.ok_or_else(||bad("Missing format"))?;let size=size.ok_or_else(||bad("Missing audio data"))?;if byte_rate==0||channels==0||rate==0{return Err(bad("Invalid WAV format"))}json!({"channels":channels,"sample_rate":rate,"duration_seconds":size as f64/byte_rate as f64,"bytes":b.len()})},
+ "/v1/canvas/gradient"=>{let a=val(&data,"first")?;let b=val(&data,"second")?;let valid=|s:&str|s.len()==7&&s.starts_with('#')&&s[1..].chars().all(|c|c.is_ascii_hexdigit());if !valid(a)||!valid(b){return Err(bad("Use #RRGGBB colors"))}json!({"svg":format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630"><defs><linearGradient id="g"><stop offset="0" stop-color="{a}"/><stop offset="1" stop-color="{b}"/></linearGradient></defs><rect width="100%" height="100%" fill="url(#g)"/></svg>"##)})},
+ "/v1/dev/github/repository"=>{let owner=val(&data,"owner")?;let repo=val(&data,"repo")?;let valid=|v:&str|!v.is_empty()&&v.len()<=100&&v.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'_'|'.'));if !valid(owner)||!valid(repo)||matches!(owner,"."|"..")||matches!(repo,"."|".."){return Err(bad("Invalid repository name"))}let r=p.http.get(format!("https://api.github.com/repos/{owner}/{repo}")).header("User-Agent","Vertice-API/2.0").send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|err(502,"provider_error","Repository unavailable"))?.json::<Value>().await.map_err(|_|unavailable())?;json!({"name":r["full_name"],"url":r["html_url"],"description":r["description"],"stars":r["stargazers_count"],"language":r["language"],"license":r["license"]["spdx_id"]})},
+ "/v1/dev/npm/package"=>{let name=val(&data,"name")?;if name.is_empty()||name.len()>214||!name.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'@'|'/'|'-'|'_'|'.'))||name.contains(".."){return Err(bad("Invalid package name"))}let encoded:String=url::form_urlencoded::byte_serialize(name.as_bytes()).collect();let r=p.http.get(format!("https://registry.npmjs.org/{encoded}/latest")).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|err(502,"provider_error","Package unavailable"))?.json::<Value>().await.map_err(|_|unavailable())?;json!({"name":r["name"],"version":r["version"],"description":r["description"],"license":r["license"],"homepage":r["homepage"]})},
+ "/v1/random/joke"|"/v1/random/fact"|"/v1/random/quote"=>{use rand::seq::SliceRandom;let items:&[&str]=match path.as_str(){"/v1/random/joke"=>&["Byte tried to debug his lunch. It was already in production.","My API never lies. It just returns 500 when asked difficult questions.","The cache remembered everything except why we needed it."],"/v1/random/fact"=>&["HTTP 204 indicates that a successful response has no content.","SHA-256 produces a 256-bit digest.","JSON supports arrays and objects as well as primitive values."],_=>&["Build a small thing that works, then make it bigger.","A reliable API is a promise kept.","Good code lets the next developer breathe."]};json!({"text":items.choose(&mut rand::thread_rng()).unwrap()})},
  "/v1/random/uuid"=>json!({"uuid":id()}),
  "/v1/random/number"=>{let max=data["max"].as_str().unwrap_or("100").parse::<u64>().map_err(|_|bad("Invalid max"))?;if max==0||max>1_000_000_000{return Err(bad("max must be 1–1000000000"))}use rand::Rng;json!({"number":rand::thread_rng().gen_range(0..=max)})},
  "/v1/dev/json/format"|"/v1/dev/json/validate"=>{let v:Value=serde_json::from_str(val(&data,"text")?).map_err(|_|bad("Invalid JSON"))?;json!({"valid":true,"formatted":serde_json::to_string_pretty(&v).unwrap_or_default()})},
@@ -397,8 +481,8 @@ pub fn router(p:Arc<Platform>)->Router<Arc<AppState>>{
  for e in endpoints().into_iter().filter(|e|!["/v1/models","/v1/chat/completions"].contains(&e.path)){generic=if e.method=="GET"{generic.route(e.path,get(general))}else{generic.route(e.path,post(general))};}
  let api=Router::<Arc<AppState>>::new().route("/v1/models",get(super::models_endpoint)).route("/v1/chat/completions",post(super::chat_completions_endpoint)).merge(generic.with_state::<Arc<AppState>>(p.clone())).route_layer(middleware::from_fn_with_state(p.clone(),gate));
  let mut pages=Router::new();
- for route in ["/","/home","/docs","/apis","/pricing","/status","/changelog","/terms","/privacy","/login","/register","/dashboard","/playground","/dashboard/{*page}","/admin","/admin/{*page}"]{pages=pages.route(route,get(page));}
- pages=pages.route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
+ for route in ["/","/home","/docs","/apis","/pricing","/status","/changelog","/terms","/privacy","/login","/register","/forgot-password","/reset-password","/verify-email","/dashboard","/playground","/dashboard/{*page}","/admin","/admin/{*page}"]{pages=pages.route(route,get(page));}
+ pages=pages.route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
  api.merge(pages.with_state::<Arc<AppState>>(p))
 }
 #[cfg(test)]

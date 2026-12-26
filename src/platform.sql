@@ -46,3 +46,11 @@ CREATE TABLE IF NOT EXISTS vertice_v2.endpoint_settings (
 CREATE TABLE IF NOT EXISTS vertice_v2.login_attempts (
  identity_hash text PRIMARY KEY, attempts integer NOT NULL, reset_at bigint NOT NULL
 );
+CREATE TABLE IF NOT EXISTS vertice_v2.email_tokens (
+ hash text PRIMARY KEY, user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
+ purpose text NOT NULL, expires_at bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vertice_v2.mail_outbox (
+ id text PRIMARY KEY, user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
+ subject text NOT NULL, body text NOT NULL, created_at bigint NOT NULL, attempts integer NOT NULL DEFAULT 0
+);

@@ -17,11 +17,12 @@ Run with VERTICE_V2=1. Without it the old site/API are still available.
   `PAYPAL_WEBHOOK_ID`, `PAYPAL_MODE` (sandbox default). Configure USD 2/month
   recurring subscription and webhook `<origin>/webhooks/paypal`. Check sandbox
   activation, renewal, cancellation, failed payment and duplicate deliveries.
+- Optional email JSON adapter (`VERTICE_MAIL_URL`, `VERTICE_MAIL_FROM`, `VERTICE_MAIL_TOKEN`) compatible with a Resend-style request. It enables verification, password reset and email referral notifications. Not activated until an authorized provider is chosen.
 - Optional `VERTICE_ADSTERRA_IFRAME_URL`: HTTPS banner iframe from authorized
   Adsterra setup. No third-party scripts in authenticated app context.
 - Provider adapters: `VERTICE_DOWNLOAD_URL`, `VERTICE_SEARCH_URL`,
   `VERTICE_IMAGE_URL`, `VERTICE_SPEECH_URL`, `VERTICE_TRANSLATE_URL`,
-  `VERTICE_MEDIA_URL`. Each accepts POST JSON {endpoint, parameters}; optional
+  `VERTICE_MEDIA_URL`, `VERTICE_TOOLS_URL`, `VERTICE_RESPONSES_URL`, `VERTICE_EMBEDDINGS_URL`, `VERTICE_ALIGHT_URL`. Each accepts POST JSON {endpoint, parameters}; optional
   bearer via matching variable suffixed _KEY. Must return valid JSON and respect
   content authorization; unconfigured endpoints return 503, no charge.
   These are integration interfaces, not claimed providers. Alight Motion endpoints
@@ -42,7 +43,7 @@ Run with VERTICE_V2=1. Without it the old site/API are still available.
 - Public documentation/status based on recorded outcomes, not invented uptime.
 - PayPal server-side plan validation and webhook verification scaffold.
 - Pending: configure and live-test external providers, real PayPal sandbox,
-  email verification/recovery and mail delivery, Adsterra interstitial approval
+  email provider and live verification/recovery/mail delivery tests, Adsterra interstitial approval
   verification, complete endpoint list, full admin audit/credentials UI,
   cancellation management, payment fraud/reconciliation, secure legal copy,
   extended security/load/credit boundary tests, full i18n, actual uptime probes.
