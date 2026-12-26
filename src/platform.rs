@@ -154,6 +154,22 @@ async fn usage(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
  Ok(Json(json!({"days":history,"first_recorded":started})))
 }
 
+// Holiday rewards use fixed UTC-3 dates and an atomic per-account claim.
+const HOLIDAY_START:i64=1798254000; // 26 Dec 2026 00:00 Argentina
+const HOLIDAY_END:i64=1798858800; // 2 Jan 2027 00:00 Argentina
+async fn holiday(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
+ let uid=user(&p,&h).await?; let claims:Vec<i64>=sqlx::query_scalar("SELECT day FROM vertice_v2.holiday_claims WHERE user_id=$1").bind(uid).fetch_all(&p.db).await.map_err(db_err)?;
+ Ok(Json(json!({"now":now(),"start":HOLIDAY_START,"end":HOLIDAY_END,"claims":claims})))
+}
+async fn holiday_claim(State(p):State<Arc<Platform>>,h:HeaderMap,Path(day):Path<i64>)->Result<Json<Value>>{
+ let uid=user(&p,&h).await?; let t=now(); if !(1..=7).contains(&day)||t<HOLIDAY_START+(day-1)*DAY||t>=HOLIDAY_END{return Err(err(400,"unavailable","Reward is not available."))}
+ let mut tx=p.db.begin().await.map_err(db_err)?;
+ let inserted=sqlx::query("INSERT INTO vertice_v2.holiday_claims(user_id,day) VALUES($1,$2) ON CONFLICT DO NOTHING").bind(&uid).bind(day).execute(&mut *tx).await.map_err(db_err)?.rows_affected();
+ if inserted==0{return Err(err(409,"claimed","Reward already claimed."))}
+ let reward=if day==7 {sqlx::query("UPDATE vertice_v2.users SET daily=CASE WHEN premium_until<=$2 THEN 10000 ELSE daily END,premium_until=GREATEST(premium_until,$2)+$3 WHERE id=$1").bind(&uid).bind(t).bind(3*DAY).execute(&mut *tx).await.map_err(db_err)?;json!({"premium_days":3})}else{let amount=day*25;sqlx::query("INSERT INTO vertice_v2.bonus VALUES($1,$2,$3,$4,'holiday')").bind(id()).bind(&uid).bind(amount).bind(t+30*DAY).execute(&mut *tx).await.map_err(db_err)?;json!({"credits":amount})};
+ tx.commit().await.map_err(db_err)?;Ok(Json(reward))
+}
+
 fn cookie(headers:&HeaderMap, key:&str)->Option<String>{
  headers.get(header::COOKIE)?.to_str().ok()?.split(';').find_map(|x|{let (k,v)=x.trim().split_once('=')?;(k==key).then(||v.to_string())})
 }
@@ -559,7 +575,7 @@ pub fn router(p:Arc<Platform>)->Router<Arc<AppState>>{
  let api=Router::<Arc<AppState>>::new().route("/v1/models",get(super::models_endpoint)).route("/v1/chat/completions",post(super::chat_completions_endpoint)).merge(generic.with_state::<Arc<AppState>>(p.clone())).route_layer(middleware::from_fn_with_state(p.clone(),gate));
  let mut pages=Router::new();
  for route in ["/","/home","/docs","/apis","/models","/pricing","/status","/changelog","/terms","/privacy","/login","/register","/forgot-password","/reset-password","/verify-email","/dashboard","/playground","/dashboard/{*page}","/admin","/admin/{*page}"]{pages=pages.route(route,get(page));}
- pages=pages.route("/v2/font.css",get(font_css)).route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/opencode.json",get(opencode)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/usage",get(usage)).route("/account/owner/activate",post(activate_owner)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/cancel-subscription",post(cancel_subscription)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
+ pages=pages.route("/v2/font.css",get(font_css)).route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/opencode.json",get(opencode)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/usage",get(usage)).route("/account/holiday",get(holiday)).route("/account/holiday/{day}",post(holiday_claim)).route("/account/owner/activate",post(activate_owner)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/cancel-subscription",post(cancel_subscription)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
  api.merge(pages.with_state::<Arc<AppState>>(p)).route("/catalog/models",get(public_models))
 }
 #[cfg(test)]
