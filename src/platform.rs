@@ -106,7 +106,7 @@ fn endpoints()->Vec<Endpoint> {
  add!("GET","/v1/dev/npm/package","dev",1,"NPM package",json!({"name":"react"}),None);
  v
 }
-fn configured(e:&Endpoint)->bool {e.provider.is_none_or(|k|std::env::var(k).ok().is_some_and(|v| !v.is_empty()))||e.path=="/v1/download/drive"||e.path=="/v1/download/tiktok"}
+fn configured(e:&Endpoint)->bool {e.provider.is_none_or(|k|std::env::var(k).ok().is_some_and(|v| !v.is_empty()))||e.path=="/v1/download/drive"||e.path=="/v1/download/tiktok"||e.path=="/v1/download/reddit"}
 async fn catalog(State(p):State<Arc<Platform>>)->Result<Json<Value>> {
  let rows=sqlx::query("SELECT * FROM vertice_v2.endpoint_settings").fetch_all(&p.db).await.map_err(db_err)?;
  Ok(Json(json!({"google_configured":google_configured(),"categories":CATEGORIES,"endpoints":endpoints().iter().map(|e|{
@@ -525,6 +525,19 @@ async fn general(State(p):State<Arc<Platform>>,req:Request)->Result<Json<Value>>
  if target.scheme()!="https"||!target.username().is_empty()||target.password().is_some(){return Err(bad("Use a public HTTPS media URL."))}
  let hosts:&[&str]=match path.as_str(){"/v1/download/drive"=>&["drive.google.com"],"/v1/download/youtube"=>&["youtube.com","youtu.be"],"/v1/download/tiktok"=>&["tiktok.com"],"/v1/download/instagram"=>&["instagram.com"],"/v1/download/facebook"=>&["facebook.com","fb.watch"],"/v1/download/twitter"=>&["x.com","twitter.com"],"/v1/download/pinterest"=>&["pinterest.com","pin.it"],"/v1/download/soundcloud"=>&["soundcloud.com"],"/v1/download/reddit"=>&["reddit.com","redd.it"],_=>&[]};
  if !target.host_str().is_some_and(|h|hosts.iter().any(|x|h==*x||h.ends_with(&format!(".{x}")))){return Err(bad("URL does not belong to the requested platform."))}
+ }
+ if path=="/v1/download/reddit"&&env(provider).is_none(){
+ let input=url::Url::parse(val(&data,"url")?).map_err(|_|bad("Invalid Reddit URL"))?;
+ let segments:Vec<&str>=input.path_segments().map(|x|x.collect()).unwrap_or_default();
+ let file_id=if input.host_str()==Some("redd.it"){segments.first().copied()}else{segments.windows(2).find(|x|x[0]=="comments").map(|x|x[1])}.filter(|x|!x.is_empty()&&x.len()<=16&&x.bytes().all(|b|b.is_ascii_alphanumeric())).ok_or_else(||bad("Use a Reddit post URL."))?;
+ let endpoint=format!("https://www.reddit.com/comments/{file_id}.json?raw_json=1&limit=1");
+ let response=p.http.get(endpoint).header("User-Agent","VerticeAPI/2.0 (public post metadata)").send().await.map_err(|_|err(502,"provider_error","Reddit is unavailable"))?.error_for_status().map_err(|_|err(502,"provider_error","Reddit rejected the request"))?;
+ let mut bytes=Vec::new();let mut stream=response.bytes_stream();while let Some(chunk)=stream.next().await{let chunk=chunk.map_err(|_|unavailable())?;if bytes.len()+chunk.len()>1_000_000{return Err(err(502,"provider_error","Reddit response too large"))}bytes.extend_from_slice(&chunk);}
+ let data:Value=serde_json::from_slice(&bytes).map_err(|_|err(502,"provider_error","Invalid Reddit response"))?;
+ let post=&data[0]["data"]["children"][0]["data"];
+ let candidate=post["secure_media"]["reddit_video"]["fallback_url"].as_str().or_else(||post["media"]["reddit_video"]["fallback_url"].as_str()).or_else(||post["url_overridden_by_dest"].as_str()).ok_or_else(||err(502,"provider_error","No supported media in Reddit post"))?;
+ let link=url::Url::parse(candidate).ok().filter(|u|u.scheme()=="https"&&u.username().is_empty()&&u.password().is_none()&&u.host_str().is_some_and(|h|["v.redd.it","i.redd.it"].contains(&h))).ok_or_else(||err(502,"provider_error","No supported Reddit-hosted media"))?;
+ return Ok(Json(json!({"platform":"reddit","media_url":link.as_str(),"title":post["title"],"is_video":post["is_video"],"note":"Reddit video links may not include audio."})))
  }
  if path=="/v1/download/drive"{
  let target=url::Url::parse(val(&data,"url")?).map_err(|_|bad("Invalid Drive URL"))?;
