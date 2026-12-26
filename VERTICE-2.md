@@ -83,11 +83,12 @@ las siguientes rutas. El acceso a Vértice conserva su API key y sus cuotas.
 Si se configura `VERTICE_IMAGE_URL` o `VERTICE_SPEECH_URL`, se usa el adaptador
 personalizado correspondiente en lugar del proveedor predeterminado.
 
-- `POST /v1/images/generations` usa Pollinations Classic (Sana). JSON
+- `POST /v1/images/generations` (Image generator v1) usa el proveedor anónimo predeterminado. JSON
   `{"prompt":"Una taza azul","size":"768x512","n":1}`. Devuelve
   `data[0].b64_json` y `mime_type`. Admite 768x768, 768x512, 512x768 y
   512x512. Se aplica el límite externo aproximado de una imagen cada 45 segundos
   por IP. El proveedor incorpora su marca de agua.
+- `POST /v2/images/generations` (Image generator v2) requiere `IMAGE_V2_WORKER_URL` e `IMAGE_V2_WORKER_KEY`. JSON `{"prompt":"Una taza azul"}`, Bearer con la clave. Solo admite `prompt` y `n=1`; el tamaño y la semilla se ignoran. Devuelve `data[0].b64_json` y `mime_type`. Sin configurar, responde 503.
 - `POST /v1/audio/speech` usa Prexzy TTS. JSON
   `{"input":"Hola mundo","language":"es","response_format":"mp3"}`.
   Devuelve audio binario. Idiomas es, en, pt, fr, de e it. La voz depende del idioma.

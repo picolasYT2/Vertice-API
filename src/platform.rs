@@ -66,7 +66,8 @@ fn endpoints()->Vec<Endpoint> {
  macro_rules! add {($m:literal,$p:literal,$c:literal,$cost:literal,$t:literal,$example:expr,$env:expr)=>{v.push(Endpoint{method:$m,path:$p,category:$c,cost:$cost,title:$t,example:$example,provider:$env});}}
  add!("GET","/v1/models","ai",0,"Models",json!({}),None);
  add!("POST","/v1/chat/completions","ai",1,"Chat completions",json!({"model":"","messages":[{"role":"user","content":"Hola"}],"stream":false}),None);
- add!("POST","/v1/images/generations","ai",10,"Image generation",json!({"prompt":"Landscape"}),Some("VERTICE_IMAGE_URL"));
+ add!("POST","/v1/images/generations","ai",10,"Image generator v1",json!({"prompt":"Landscape"}),Some("VERTICE_IMAGE_URL"));
+ add!("POST","/v2/images/generations","ai",10,"Image generator v2",json!({"prompt":"Landscape"}),None);
  add!("POST","/v1/audio/speech","ai",4,"Speech",json!({"input":"Hola"}),Some("VERTICE_SPEECH_URL"));
  add!("POST","/v1/responses","ai",1,"Responses",json!({"model":"","input":"Hola"}),Some("VERTICE_RESPONSES_URL"));
  add!("POST","/v1/embeddings","ai",1,"Embeddings",json!({"model":"","input":"Hola"}),Some("VERTICE_EMBEDDINGS_URL"));
@@ -558,6 +559,7 @@ fn xml_escape(s:&str)->String{s.replace('&',"&amp;").replace('<',"&lt;").replace
 async fn general(State(p):State<Arc<Platform>>,req:Request)->Result<Json<Value>>{
  let path=req.uri().path().to_owned();let data=if req.method()==axum::http::Method::GET {let pairs:HashMap<String,String>=url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).into_owned().collect();json!(pairs)}else{let b=axum::body::to_bytes(req.into_body(),if path=="/v1/audio/transcriptions"{12*1024*1024}else{1024*1024}).await.map_err(|_|bad("Body too large."))?;serde_json::from_slice(&b).map_err(|_|bad("Invalid JSON"))?};
  let e=endpoints().into_iter().find(|e|e.path==path).ok_or_else(||err(404,"not_found","Endpoint not found"))?;
+ if path=="/v2/images/generations" {return media_public::image_v2(&p,&data).await.map(Json)}
  if let Some(provider)=e.provider{
  if env(provider).is_none() && media_public::builtin(&path) {
   return match path.as_str() {

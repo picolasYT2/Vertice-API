@@ -40,7 +40,24 @@ pub async fn image(p:&Platform,data:&Value)->Result<Value>{
  let response=p.http.get(url).timeout(std::time::Duration::from_secs(90)).send().await.map_err(|_|provider_error())?;
  let (mime,body)=bytes(response,8*1024*1024).await?;
  if !matches!(mime.as_str(),"image/jpeg"|"image/png"|"image/webp")||body.is_empty(){return Err(provider_error())}
- Ok(json!({"created":super::now(),"data":[{"b64_json":STANDARD.encode(body)}],"mime_type":mime,"provider":"pollinations-classic"}))
+ Ok(json!({"created":super::now(),"data":[{"b64_json":STANDARD.encode(body)}],"mime_type":mime,"provider":"image-generator-v1"}))
+}
+pub async fn image_v2(p:&Platform,data:&Value)->Result<Value>{
+ if data["response_format"].as_str().is_some_and(|s|s!="b64_json"){return Err(bad("response_format debe ser b64_json."))}
+ let prompt=data["prompt"].as_str().map(str::trim).filter(|s|!s.is_empty()&&s.chars().count()<=1500).ok_or_else(||bad("prompt requerido, máximo 1500 caracteres."))?;
+ if data.get("n").is_some_and(|n|n.as_u64()!=Some(1)){return Err(bad("Solo se admite n=1."))}
+ let url=env("IMAGE_V2_WORKER_URL").ok_or_else(unavailable)?;
+ let key=env("IMAGE_V2_WORKER_KEY").ok_or_else(unavailable)?;
+ let response=p.http.post(url).bearer_auth(key).json(&json!({"prompt":prompt})).timeout(std::time::Duration::from_secs(90)).send().await.map_err(|_|provider_error())?;
+ let (_,body)=bytes(response,8*1024*1024).await?;
+ let mime=sniff_image(&body).ok_or_else(provider_error)?;
+ Ok(json!({"created":super::now(),"data":[{"b64_json":STANDARD.encode(body)}],"mime_type":mime,"provider":"image-generator-v2"}))
+}
+fn sniff_image(b:&[u8])->Option<&'static str> {
+ if b.len()>12 && &b[..8]==b"\x89PNG\r\n\x1a\n" {return Some("image/png")}
+ if b.len()>3 && b[..3]==[0xFF,0xD8,0xFF] {return Some("image/jpeg")}
+ if b.len()>12 && &b[..4]==b"RIFF" && &b[8..12]==b"WEBP" {return Some("image/webp")}
+ None
 }
 pub async fn transcribe(p:&Platform,data:&Value)->Result<Value>{
  let encoded=data["audio_base64"].as_str().filter(|s|s.len()<=11_000_000).ok_or_else(||bad("audio_base64 requerido (máximo 8 MB)."))?;
