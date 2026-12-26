@@ -357,6 +357,18 @@ async fn subscribe(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value
  sqlx::query("INSERT INTO vertice_v2.paypal_subscriptions VALUES($1,$2) ON CONFLICT DO NOTHING").bind(sid).bind(uid).execute(&p.db).await.map_err(db_err)?;
  Ok(Json(json!({"approval_url":approval})))
 }
+async fn cancel_subscription(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
+ csrf(&p,&h)?;let uid=user(&p,&h).await?;let access=paypal_token(&p).await?;
+ let ids=sqlx::query_scalar::<_,String>("SELECT subscription_id FROM vertice_v2.paypal_subscriptions WHERE user_id=$1").bind(&uid).fetch_all(&p.db).await.map_err(db_err)?;
+ let mut cancelled=0;
+ for sid in ids{let d=p.http.get(format!("{}/v1/billing/subscriptions/{sid}",paypal_base())).bearer_auth(&access).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unavailable())?.json::<Value>().await.map_err(|_|unavailable())?;
+ if d["custom_id"].as_str()!=Some(uid.as_str()){return Err(forbidden())}
+ if d["status"]=="ACTIVE"||d["status"]=="SUSPENDED"{
+ p.http.post(format!("{}/v1/billing/subscriptions/{sid}/cancel",paypal_base())).bearer_auth(&access).json(&json!({"reason":"User cancelled automatic renewal in Vertice API"})).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unavailable())?;cancelled+=1;
+ }}
+ // Keep premium_until and bank unchanged until the paid period actually ends.
+ Ok(Json(json!({"cancelled":cancelled})))
+}
 async fn paypal_webhook(State(p):State<Arc<Platform>>,h:HeaderMap,Json(event):Json<Value>)->Result<Json<Value>>{
  let access=paypal_token(&p).await?;let wh=env("PAYPAL_WEBHOOK_ID").ok_or_else(unavailable)?;
  let get=|name:&str| h.get(name).and_then(|v|v.to_str().ok()).ok_or_else(unauthorized);
@@ -473,6 +485,9 @@ async fn general(State(p):State<Arc<Platform>>,req:Request)->Result<Json<Value>>
  _=>return Err(err(404,"not_found","Endpoint not found"))
  };Ok(Json(out))
 }
+async fn opencode(State(p):State<Arc<Platform>>)->Json<Value>{
+ Json(json!({"$schema":"https://opencode.ai/config.json","provider":{"vertice":{"name":"Vértice","npm":"@ai-sdk/openai-compatible","options":{"baseURL":format!("{}/v1",p.origin),"apiKey":"{env:VERTICE_API_KEY}"},"models":{}}}}))
+}
 async fn page()->Response{let mut r=axum::response::Html(include_str!("../public/v2/index.html")).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));r}
 async fn css()->Response{([(header::CONTENT_TYPE,"text/css; charset=utf-8")],include_str!("../public/v2/app.css")).into_response()}
 async fn js()->Response{([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../public/v2/app.js")).into_response()}
@@ -482,7 +497,7 @@ pub fn router(p:Arc<Platform>)->Router<Arc<AppState>>{
  let api=Router::<Arc<AppState>>::new().route("/v1/models",get(super::models_endpoint)).route("/v1/chat/completions",post(super::chat_completions_endpoint)).merge(generic.with_state::<Arc<AppState>>(p.clone())).route_layer(middleware::from_fn_with_state(p.clone(),gate));
  let mut pages=Router::new();
  for route in ["/","/home","/docs","/apis","/pricing","/status","/changelog","/terms","/privacy","/login","/register","/forgot-password","/reset-password","/verify-email","/dashboard","/playground","/dashboard/{*page}","/admin","/admin/{*page}"]{pages=pages.route(route,get(page));}
- pages=pages.route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
+ pages=pages.route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/opencode.json",get(opencode)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/cancel-subscription",post(cancel_subscription)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
  api.merge(pages.with_state::<Arc<AppState>>(p))
 }
 #[cfg(test)]

@@ -27,7 +27,7 @@ Run with VERTICE_V2=1. Without it the old site/API are still available.
   content authorization; unconfigured endpoints return 503, no charge.
   These are integration interfaces, not claimed providers. Alight Motion endpoints
   inspect user-provided exported XML; the linked third-party premium website has
-  no declared license and is not copied or used to bypass licensing.
+  no declared open-source license and explicitly disallows commercial resale. It is not copied or used to bypass licensing.
 
 ## Candidate implementation
 - Responsive monochrome landing with original CSS Byte mascot, bilingual toggle,
@@ -45,8 +45,8 @@ Run with VERTICE_V2=1. Without it the old site/API are still available.
 - Pending: configure and live-test external providers, real PayPal sandbox,
   email provider and live verification/recovery/mail delivery tests, Adsterra interstitial approval
   verification, complete endpoint list, full admin audit/credentials UI,
-  cancellation management, payment fraud/reconciliation, secure legal copy,
-  extended security/load/credit boundary tests, full i18n, actual uptime probes.
+  live cancellation/reconciliation testing, payment fraud/reconciliation, secure legal copy,
+  extended security/load/credit boundary tests, full i18n of all diagnostic messages, actual uptime probes.
   Existing legacy work/private admin routes are not exposed in v2; /v1/models
   and /v1/chat/completions are kept with API key authentication.
 - Database and service migration must be staged without changing OmniAI or VPS.
