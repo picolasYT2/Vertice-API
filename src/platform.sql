@@ -66,3 +66,7 @@ CREATE TABLE IF NOT EXISTS vertice_v2.owner_activations (
  user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
  email text NOT NULL, code_hash text PRIMARY KEY, activated_at bigint NOT NULL
 );
+
+-- Idempotent migration: aggregate observed request duration, never request content.
+ALTER TABLE vertice_v2.usage_daily ADD COLUMN IF NOT EXISTS latency_sum_ms bigint NOT NULL DEFAULT 0;
+ALTER TABLE vertice_v2.usage_daily ADD COLUMN IF NOT EXISTS latency_samples bigint NOT NULL DEFAULT 0;
