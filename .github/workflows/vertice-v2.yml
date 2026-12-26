@@ -1,0 +1,61 @@
+name: Vertice v2 checks
+on:
+  push:
+    branches: ['vertice-v2']
+  pull_request:
+    branches: ['main']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: vertice_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+      - run: node --check public/v2/app.js
+      - run: cargo build --locked
+      - name: Auth, key scopes, credits and failed-request refund
+        env:
+          VERTICE_V2: '1'
+          VERTICE_DATABASE_URL: 'postgres://postgres:test@localhost:5432/vertice_test'
+          VERTICE_PUBLIC_ORIGIN: 'http://127.0.0.1:10000'
+          HOST: '127.0.0.1'
+          PORT: '10000'
+        run: |
+          target/debug/vertice-api > /tmp/vertice.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for i in $(seq 1 45); do curl -fsS http://127.0.0.1:10000/health && break; sleep 1; done
+          node tests/vertice-v2.mjs
+      - name: Install browser for UI smoke test
+        run: |
+          npm install --prefix /tmp/vertice-browser playwright@1.56.1
+          /tmp/vertice-browser/node_modules/.bin/playwright install --with-deps chromium
+      - name: Responsive landing, auth and dashboard smoke test
+        env:
+          VERTICE_V2: '1'
+          VERTICE_DATABASE_URL: 'postgres://postgres:test@localhost:5432/vertice_test'
+          VERTICE_PUBLIC_ORIGIN: 'http://127.0.0.1:10000'
+          HOST: '127.0.0.1'
+          PORT: '10000'
+        run: |
+          target/debug/vertice-api > /tmp/vertice-ui.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for i in $(seq 1 45); do curl -fsS http://127.0.0.1:10000/health && break; sleep 1; done
+          node tests/vertice-v2-ui.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vertice-v2-cargo-lock
+          path: Cargo.lock

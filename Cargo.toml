@@ -1,6 +1,6 @@
 [package]
 name = "vertice-api"
-version = "0.2.0"
+version = "2.0.0"
 edition = "2024"
 
 [dependencies]
@@ -21,6 +21,13 @@ rand = "0.8"
 hex = "0.4"
 subtle = "2.6"
 url = "2"
+
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "json"] }
+argon2 = "0.5"
+base64 = "0.22"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+roxmltree = "0.20"
+regex = "1"
 
 [profile.release]
 opt-level = 3

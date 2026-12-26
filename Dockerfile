@@ -3,11 +3,12 @@ WORKDIR /build
 
 # Cache dependencies first
 COPY Cargo.toml Cargo.lock* ./
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
+RUN mkdir -p src && echo "fn main() {}" > src/main.rs && cargo build --release --locked && rm -rf src
 
 # Build the real binary
 COPY src ./src
-RUN touch src/main.rs && cargo build --release
+COPY public/v2 ./public/v2
+RUN touch src/main.rs && cargo build --release --locked
 
 FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
