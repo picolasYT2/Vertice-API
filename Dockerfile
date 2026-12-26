@@ -7,6 +7,7 @@ RUN mkdir -p src && echo "fn main() {}" > src/main.rs && cargo build --release &
 
 # Build the real binary
 COPY src ./src
+COPY public/v2 ./public/v2
 RUN touch src/main.rs && cargo build --release
 
 FROM node:22-bookworm-slim AS runtime

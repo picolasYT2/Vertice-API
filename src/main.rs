@@ -1,6 +1,7 @@
 mod dashboard;
 mod free_providers;
 mod work;
+mod platform;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
@@ -2788,7 +2789,11 @@ async fn main() {
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
-    let mut app = Router::new()
+    let app = if std::env::var("VERTICE_V2").as_deref() == Ok("1") {
+        let platform = platform::Platform::connect().await.expect("Vértice 2.0: configuración PostgreSQL inválida");
+        platform::router(platform).route("/health", get(health_endpoint))
+    } else {
+        let mut legacy = Router::new()
         .route("/", get(health_or_home))
         .route("/health", get(health_endpoint))
         .route("/v1/models", get(models_endpoint))
@@ -2813,8 +2818,10 @@ async fn main() {
         .route("/v1/work/{id}/file", get(work_file_handler));
 
     for route in state.assets.keys() {
-        app = app.route(route, get(static_asset).head(static_asset));
+        legacy = legacy.route(route, get(static_asset).head(static_asset));
     }
+        legacy
+    };
 
     let app = app
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES + 1024))

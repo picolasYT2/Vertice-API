@@ -1,0 +1,53 @@
+# Vértice API 2.0 — candidate branch
+The current Rust gateway and its provider configuration are retained. This branch
+introduces an opt-in architecture. **No production cutover until Rust build,
+PostgreSQL integration tests, external integrations and migration are verified.**
+Run with VERTICE_V2=1. Without it the old site/API are still available.
+
+## Requirements
+- PostgreSQL connection **dedicated to Vértice** (`VERTICE_DATABASE_URL`). Tables
+  are created only in schema `vertice_v2`. Do not reuse OmniAI credentials;
+  provision a dedicated database user/schema with owner permission first.
+- `VERTICE_PUBLIC_ORIGIN` (HTTPS URL); `VERTICE_ADMIN_EMAIL` (owner must
+  authenticate using verified Google account). Create owner account through Google
+  before public signups. Email/password accounts are unverified.
+- Google: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, redirect URL
+  `<origin>/account/google/callback`.
+- PayPal: `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_PLAN_ID`,
+  `PAYPAL_WEBHOOK_ID`, `PAYPAL_MODE` (sandbox default). Configure USD 2/month
+  recurring subscription and webhook `<origin>/webhooks/paypal`. Check sandbox
+  activation, renewal, cancellation, failed payment and duplicate deliveries.
+- Optional `VERTICE_ADSTERRA_IFRAME_URL`: HTTPS banner iframe from authorized
+  Adsterra setup. No third-party scripts in authenticated app context.
+- Provider adapters: `VERTICE_DOWNLOAD_URL`, `VERTICE_SEARCH_URL`,
+  `VERTICE_IMAGE_URL`, `VERTICE_SPEECH_URL`, `VERTICE_TRANSLATE_URL`,
+  `VERTICE_MEDIA_URL`. Each accepts POST JSON {endpoint, parameters}; optional
+  bearer via matching variable suffixed _KEY. Must return valid JSON and respect
+  content authorization; unconfigured endpoints return 503, no charge.
+  These are integration interfaces, not claimed providers. Alight Motion endpoints
+  inspect user-provided exported XML; the linked third-party premium website has
+  no declared license and is not copied or used to bypass licensing.
+
+## Candidate implementation
+- Responsive monochrome landing with original CSS Byte mascot, bilingual toggle,
+  light/dark, auth, dashboard, API keys, status, catalog, playground, referrals,
+  billing, settings, owner summary/user blocking/endpoint configuration.
+- PostgreSQL account sessions, Argon2 password hashes, Google OAuth PKCE, scoped
+  opaque hashed API keys, Free 3/Premium 20, balance reservations, 24h cycle,
+  Free 300/Premium 10000, referral bonus 50/100 valid 30 days, bounded processing
+  queue with no fixed requests/minute, SSE observation/refund.
+- Existing chat/models gateway and nine-category registry; local QR, text-card SVG,
+  SHA-256, JSON, Base64, regex, UUID, random number, WAV metadata, XML metadata +
+  configured-adapter routes. GitHub search uses the public GitHub API.
+- Public documentation/status based on recorded outcomes, not invented uptime.
+- PayPal server-side plan validation and webhook verification scaffold.
+- Pending: configure and live-test external providers, real PayPal sandbox,
+  email verification/recovery and mail delivery, Adsterra interstitial approval
+  and integration, complete endpoint list, full admin audit/credentials UI,
+  cancellation management, payment fraud/reconciliation, secure legal copy,
+  extended security/load/credit boundary tests, full i18n, actual uptime probes.
+  Existing legacy work/private admin routes are not exposed in v2; /v1/models
+  and /v1/chat/completions are kept with API key authentication.
+- Database and service migration must be staged without changing OmniAI or VPS.
+  Do not activate VERTICE_V2 until these checks pass. Render service's existing
+  domain and settings remain intact. Rollback: previous commit and config.

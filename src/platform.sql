@@ -1,0 +1,45 @@
+CREATE SCHEMA IF NOT EXISTS vertice_v2;
+CREATE TABLE IF NOT EXISTS vertice_v2.users (
+ id text PRIMARY KEY, email text UNIQUE NOT NULL, name text NOT NULL,
+ password_hash text, google_sub text UNIQUE, verified boolean NOT NULL DEFAULT false,
+ blocked boolean NOT NULL DEFAULT false, premium_until bigint NOT NULL DEFAULT 0,
+ daily bigint NOT NULL DEFAULT 300 CHECK (daily>=0), bank bigint NOT NULL DEFAULT 0 CHECK (bank>=0),
+ cycle_at bigint NOT NULL DEFAULT 0, referred_by text REFERENCES vertice_v2.users(id),
+ rewarded boolean NOT NULL DEFAULT false, successes bigint NOT NULL DEFAULT 0,
+ created_at bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vertice_v2.sessions (
+ hash text PRIMARY KEY, user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE, expires_at bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vertice_v2.keys (
+ id text PRIMARY KEY, user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
+ name text NOT NULL, hash text UNIQUE NOT NULL, suffix text NOT NULL, scopes text[] NOT NULL, created_at bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vertice_v2.bonus (
+ id text PRIMARY KEY, user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
+ balance bigint NOT NULL CHECK(balance>=0), expires_at bigint NOT NULL, kind text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vertice_v2.reservations (
+ id text PRIMARY KEY, user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
+ endpoint text NOT NULL, cycle_at bigint NOT NULL, daily bigint NOT NULL, bank bigint NOT NULL,
+ bonuses jsonb NOT NULL, expires_at bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vertice_v2.errors (
+ id bigserial PRIMARY KEY, endpoint text NOT NULL, status integer NOT NULL, occurred_at bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vertice_v2.endpoint_stats (
+ endpoint text PRIMARY KEY, ok bigint NOT NULL DEFAULT 0, failed bigint NOT NULL DEFAULT 0,
+ last_status integer NOT NULL, last_at bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vertice_v2.notifications (
+ id text PRIMARY KEY, user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
+ message text NOT NULL, created_at bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vertice_v2.paypal_subscriptions (
+ subscription_id text PRIMARY KEY, user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS vertice_v2.paypal_events (id text PRIMARY KEY, received_at bigint NOT NULL);
+CREATE TABLE IF NOT EXISTS vertice_v2.endpoint_settings (
+ endpoint text PRIMARY KEY, enabled boolean NOT NULL DEFAULT true,
+ cost bigint NOT NULL CHECK(cost>=0 AND cost<=10000)
+);
