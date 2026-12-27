@@ -28,6 +28,7 @@ base64 = "0.22"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 roxmltree = "0.20"
 regex = "1"
+ring = "0.17"
 
 [profile.release]
 opt-level = 3

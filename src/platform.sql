@@ -85,3 +85,8 @@ CREATE TABLE IF NOT EXISTS vertice_v2.admin_audit (
  id bigserial PRIMARY KEY, actor text NOT NULL, target text NOT NULL,
  action text NOT NULL, created_at bigint NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS vertice_v2.mail_credentials (
+ id integer PRIMARY KEY CHECK (id=1), sender text NOT NULL,
+ encrypted_refresh text NOT NULL, updated_at bigint NOT NULL
+);

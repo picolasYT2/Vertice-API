@@ -53,7 +53,7 @@ impl Platform {
    let _=sqlx::query("DELETE FROM vertice_v2.sessions WHERE expires_at < $1").bind(now()).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.email_tokens WHERE expires_at < $1").bind(now()).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.mail_outbox WHERE created_at < $1 OR attempts >= 5").bind(now()-7*DAY).execute(&worker.db).await;
-   if mail_configured(){let _=deliver_outbox(&worker).await;}
+   if mail_configured(&worker).await{let _=deliver_outbox(&worker).await;}
    let _=sqlx::query("DELETE FROM vertice_v2.login_attempts WHERE reset_at < $1").bind(now()).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.usage_daily WHERE day < $1").bind(now()-30*DAY).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.account_access WHERE last_seen < $1").bind(now()-30*DAY).execute(&worker.db).await;
@@ -221,7 +221,7 @@ async fn register(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<Auth>)-
  .bind(&uid).bind(&email).bind(name).bind(password).bind(b.referral).bind(now()).execute(&p.db).await.map_err(db_err)?;
  if result.rows_affected()==0{return Err(err(409,"account_exists","Account already registered."))}
  // The account remains usable for requesting another link if delivery fails.
- if mail_configured(){let _=issue_email_token(&p,&uid,&email,"verify").await;}
+ if mail_configured(&p).await{let _=issue_email_token(&p,&uid,&email,"verify").await;}
  session(&p,&uid,&h).await
 }
 async fn login(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<Auth>)->Result<Response>{
@@ -233,6 +233,32 @@ async fn login(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<Auth>)->Re
  let uid:String=row.get("id");let saved:Option<String>=row.get("password_hash");let permit=p.auth_queue.clone().try_acquire_owned().map_err(|_|err(503,"busy","Try again shortly."))?;
  let valid=tokio::task::spawn_blocking(move||{let _permit=permit;saved.and_then(|s|PasswordHash::new(&s).ok().map(|v|Argon2::default().verify_password(b.password.as_bytes(),&v).is_ok())).unwrap_or(false)}).await.unwrap_or(false);
  if !valid{return Err(unauthorized())} sqlx::query("DELETE FROM vertice_v2.login_attempts WHERE identity_hash=$1").bind(email_hash).execute(&p.db).await.map_err(db_err)?;session(&p,&uid,&h).await
+}
+#[derive(Deserialize)] struct ChangePassword {current_password:String,new_password:String}
+async fn change_password(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<ChangePassword>)->Result<Json<Value>>{
+ csrf(&p,&h)?;let uid=user(&p,&h).await?;
+ if b.current_password.len()>256||b.new_password.len()<10||b.new_password.len()>256{return Err(bad("Password must have 10–256 characters"))}
+ let identity=hash(&format!("password-change:{uid}"));
+ let attempts:i32=sqlx::query_scalar("INSERT INTO vertice_v2.login_attempts VALUES($1,1,$2) ON CONFLICT(identity_hash) DO UPDATE SET attempts=CASE WHEN vertice_v2.login_attempts.reset_at<=$3 THEN 1 ELSE LEAST(vertice_v2.login_attempts.attempts+1,100) END, reset_at=CASE WHEN vertice_v2.login_attempts.reset_at<=$3 THEN EXCLUDED.reset_at ELSE vertice_v2.login_attempts.reset_at END RETURNING attempts").bind(&identity).bind(now()+900).bind(now()).fetch_one(&p.db).await.map_err(db_err)?;
+ if attempts>10{return Err(err(429,"login_protection","Try again later."))}
+ let saved:Option<String>=sqlx::query_scalar("SELECT password_hash FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&p.db).await.map_err(db_err)?;
+ let saved=saved.ok_or_else(||bad("Use email recovery to set a password."))?;
+ let permit=p.auth_queue.clone().try_acquire_owned().map_err(|_|err(503,"busy","Try again shortly."))?;
+ let previous=saved.clone();
+ let hashed=tokio::task::spawn_blocking(move||{
+  let _permit=permit;
+  let parsed=PasswordHash::new(&previous).map_err(|_|unauthorized())?;
+  Argon2::default().verify_password(b.current_password.as_bytes(),&parsed).map_err(|_|unauthorized())?;
+  Argon2::default().hash_password(b.new_password.as_bytes(),&SaltString::generate(&mut OsRng)).map(|v|v.to_string()).map_err(|_|unavailable())
+ }).await.map_err(|_|unavailable())??;
+ let mut tx=p.db.begin().await.map_err(db_err)?;
+ let n=sqlx::query("UPDATE vertice_v2.users SET password_hash=$2 WHERE id=$1 AND password_hash=$3 AND NOT blocked").bind(&uid).bind(hashed).bind(saved).execute(&mut *tx).await.map_err(db_err)?.rows_affected();
+ if n!=1{return Err(unauthorized())}
+ let current=cookie(&h,"vrt_session").ok_or_else(unauthorized)?;
+ sqlx::query("DELETE FROM vertice_v2.sessions WHERE user_id=$1 AND hash<>$2").bind(&uid).bind(hash(&current)).execute(&mut *tx).await.map_err(db_err)?;
+ sqlx::query("DELETE FROM vertice_v2.email_tokens WHERE user_id=$1 AND purpose='reset'").bind(&uid).execute(&mut *tx).await.map_err(db_err)?;
+ sqlx::query("DELETE FROM vertice_v2.login_attempts WHERE identity_hash=$1").bind(identity).execute(&mut *tx).await.map_err(db_err)?;
+ tx.commit().await.map_err(db_err)?;Ok(Json(json!({"ok":true})))
 }
 async fn logout(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Response>{
  csrf(&p,&h)?;if let Some(t)=cookie(&h,"vrt_session"){sqlx::query("DELETE FROM vertice_v2.sessions WHERE hash=$1").bind(hash(&t)).execute(&p.db).await.map_err(db_err)?;}
@@ -251,12 +277,12 @@ async fn refresh(tx:&mut Transaction<'_,Postgres>,uid:&str,start:bool)->Result<B
 }
 async fn me(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
  let uid=user(&p,&h).await?;let mut tx=p.db.begin().await.map_err(db_err)?;let b=refresh(&mut tx,&uid,false).await?;
- let r=sqlx::query("SELECT name,email,verified,premium_until,google_sub,successes,EXISTS(SELECT 1 FROM vertice_v2.owner_activations a WHERE a.user_id=users.id AND a.email=users.email) AS owner_activated FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
+ let r=sqlx::query("SELECT name,email,verified,premium_until,google_sub,password_hash,successes,EXISTS(SELECT 1 FROM vertice_v2.owner_activations a WHERE a.user_id=users.id AND a.email=users.email) AS owner_activated FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
  let bonus:i64=sqlx::query_scalar("SELECT COALESCE(SUM(balance),0)::bigint FROM vertice_v2.bonus WHERE user_id=$1 AND expires_at>$2").bind(&uid).bind(now()).fetch_one(&mut *tx).await.map_err(db_err)?;
  let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM vertice_v2.users WHERE referred_by=$1 AND rewarded").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
  tx.commit().await.map_err(db_err)?;
  let email:String=r.get("email");let verified:bool=r.get("verified");let is_owner=!p.owner.is_empty()&&email==p.owner;let admin=is_owner&&(verified||r.get::<bool,_>("owner_activated"));
- Ok(Json(json!({"id":uid,"name":r.get::<String,_>("name"),"email":email,"verified":verified,"admin":admin,"owner_pending":is_owner&&!admin,"premium":b.premium,"premium_until":r.get::<i64,_>("premium_until"),"daily":b.daily,"bank":b.bank,"bonus":bonus,"next_reset":if b.cycle==0{0}else{b.cycle+DAY},"referrals":count,"successes":r.get::<i64,_>("successes"),"paypal_configured":paypal_configured(),"google_configured":google_configured(),"mail_configured":mail_configured(),"ad_url":if b.premium{None}else{env("VERTICE_ADSTERRA_IFRAME_URL").filter(|u|u.starts_with("https://"))},"interstitial_url":if b.premium{None}else{env("VERTICE_ADSTERRA_INTERSTITIAL_URL").filter(|u|u.starts_with("https://"))}})))
+ Ok(Json(json!({"id":uid,"name":r.get::<String,_>("name"),"email":email,"verified":verified,"has_password":r.get::<Option<String>,_>("password_hash").is_some(),"admin":admin,"owner_pending":is_owner&&!admin,"premium":b.premium,"premium_until":r.get::<i64,_>("premium_until"),"daily":b.daily,"bank":b.bank,"bonus":bonus,"next_reset":if b.cycle==0{0}else{b.cycle+DAY},"referrals":count,"successes":r.get::<i64,_>("successes"),"paypal_configured":paypal_configured(),"google_configured":google_configured(),"mail_configured":mail_configured(&p).await,"ad_url":if b.premium{None}else{env("VERTICE_ADSTERRA_IFRAME_URL").filter(|u|u.starts_with("https://"))},"interstitial_url":if b.premium{None}else{env("VERTICE_ADSTERRA_INTERSTITIAL_URL").filter(|u|u.starts_with("https://"))}})))
 }
 #[derive(Deserialize)] struct NewKey {name:String,scopes:Vec<String>}
 async fn keys(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
@@ -266,6 +292,8 @@ async fn keys(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
 async fn create_key(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<NewKey>)->Result<Json<Value>>{
  csrf(&p,&h)?;let uid=user(&p,&h).await?;if b.name.trim().is_empty() || b.name.len()>80||b.scopes.is_empty()||b.scopes.iter().any(|s|!CATEGORIES.contains(&s.as_str())){return Err(bad("Invalid key name or scopes"))}
  let mut tx=p.db.begin().await.map_err(db_err)?;let balance=refresh(&mut tx,&uid,false).await?;
+ let verified:bool=sqlx::query_scalar("SELECT verified FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
+ if !verified{return Err(err(403,"email_verification_required","Verify your email before creating API keys."))}
  let n:i64=sqlx::query_scalar("SELECT COUNT(*) FROM vertice_v2.keys WHERE user_id=$1").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
  if n>=if balance.premium{20}else{3}{return Err(err(409,"key_limit","API key limit reached."))}
  let key=format!("vrt_{}",token());let kid=id();let suffix=&key[key.len()-4..];
@@ -356,6 +384,7 @@ async fn google_start(State(p):State<Arc<Platform>>,Query(q):Query<HashMap<Strin
  let mut r=Redirect::to(u.as_str()).into_response();r.headers_mut().append(header::SET_COOKIE,HeaderValue::from_str(&format!("vrt_oauth={state}.{verifier}.{referral}; Path=/account/google; HttpOnly; SameSite=Lax; Max-Age=600{}",secure(&p))).unwrap());Ok(r)
 }
 async fn google_callback(State(p):State<Arc<Platform>>,h:HeaderMap,Query(q):Query<HashMap<String,String>>)->Result<Response>{
+ if q.get("state").is_some_and(|v|v.starts_with("mail_")){return mail_callback(&p,&h,&q).await}
  let c=cookie(&h,"vrt_oauth").ok_or_else(unauthorized)?;let parts:Vec<_>=c.split('.').collect();
  if parts.len()!=3||q.get("state").map(String::as_str)!=Some(parts[0]){return Err(unauthorized())}
  let code=q.get("code").ok_or_else(unauthorized)?;
@@ -375,7 +404,55 @@ fn gmail_configured()->bool {
  ["GMAIL_USER","GMAIL_OAUTH_CLIENT_ID","GMAIL_OAUTH_CLIENT_SECRET","GMAIL_OAUTH_REFRESH_TOKEN"]
  .iter().all(|k|env(k).is_some())
 }
-fn mail_configured()->bool {gmail_configured()||(env("VERTICE_MAIL_URL").is_some()&&env("VERTICE_MAIL_TOKEN").is_some()&&env("VERTICE_MAIL_FROM").is_some())}
+async fn stored_mail(p:&Platform)->Result<Option<(String,String)>> {
+ let row=sqlx::query("SELECT sender,encrypted_refresh FROM vertice_v2.mail_credentials WHERE id=1").fetch_optional(&p.db).await.map_err(db_err)?;
+ row.map(|r| {let encrypted:String=r.get("encrypted_refresh");Ok((r.get("sender"),mail_crypt(&encrypted,false)?))}).transpose()
+}
+fn mail_crypt(value:&str,encrypt:bool)->Result<String>{
+ use ring::aead::{Aad,LessSafeKey,Nonce,UnboundKey,AES_256_GCM};
+ let secret=env("GOOGLE_CLIENT_SECRET").ok_or_else(unavailable)?;
+ let key=Sha256::digest(format!("vertice-mail-storage-v1:{secret}").as_bytes());
+ let key=LessSafeKey::new(UnboundKey::new(&AES_256_GCM,&key).map_err(|_|unavailable())?);
+ if encrypt {
+  let mut nonce=[0u8;12];rand::thread_rng().fill_bytes(&mut nonce);
+  let mut data=value.as_bytes().to_vec();
+  key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce),Aad::empty(),&mut data).map_err(|_|unavailable())?;
+  let mut result=nonce.to_vec();result.extend(data);Ok(hex::encode(result))
+ } else {
+  let data=hex::decode(value).map_err(|_|unavailable())?;if data.len()<28{return Err(unavailable())}
+  let nonce:[u8;12]=data[..12].try_into().map_err(|_|unavailable())?;let mut body=data[12..].to_vec();
+  let plain=key.open_in_place(Nonce::assume_unique_for_key(nonce),Aad::empty(),&mut body).map_err(|_|unavailable())?;
+  String::from_utf8(plain.to_vec()).map_err(|_|unavailable())
+ }
+}
+async fn mail_configured(p:&Platform)->bool {gmail_configured()||stored_mail(p).await.ok().flatten().is_some()||(env("VERTICE_MAIL_URL").is_some()&&env("VERTICE_MAIL_TOKEN").is_some()&&env("VERTICE_MAIL_FROM").is_some())}
+async fn mail_connect(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Response>{
+ csrf(&p,&h)?;require_admin(&p,&h).await?;
+ let cid=env("GOOGLE_CLIENT_ID").ok_or_else(unavailable)?;if !google_configured(){return Err(unavailable())}
+ let state=token();let verifier=token();let challenge=base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+ let mut u=url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth").unwrap();
+ u.query_pairs_mut().append_pair("client_id",&cid).append_pair("redirect_uri",&format!("{}/account/google/callback",p.origin)).append_pair("response_type","code").append_pair("scope","openid email https://www.googleapis.com/auth/gmail.send").append_pair("access_type","offline").append_pair("prompt","consent").append_pair("state",&format!("mail_{state}")).append_pair("code_challenge",&challenge).append_pair("code_challenge_method","S256");
+ let mut r=Json(json!({"url":u.as_str()})).into_response();
+ r.headers_mut().append(header::SET_COOKIE,HeaderValue::from_str(&format!("vrt_mail_oauth={state}.{verifier}; Path=/account/google; HttpOnly; SameSite=Lax; Max-Age=600{}",secure(&p))).map_err(|_|unavailable())?);Ok(r)
+}
+async fn mail_callback(p:&Platform,h:&HeaderMap,q:&HashMap<String,String>)->Result<Response>{
+ require_admin(p,h).await?;
+ let c=cookie(h,"vrt_mail_oauth").ok_or_else(unauthorized)?;let parts:Vec<_>=c.split('.').collect();
+ let state=q.get("state").and_then(|v|v.strip_prefix("mail_")).ok_or_else(unauthorized)?;
+ if parts.len()!=2||!bool::from(state.as_bytes().ct_eq(parts[0].as_bytes())){return Err(unauthorized())}
+ let code=q.get("code").ok_or_else(unauthorized)?;let cid=env("GOOGLE_CLIENT_ID").ok_or_else(unavailable)?;let secret=env("GOOGLE_CLIENT_SECRET").ok_or_else(unavailable)?;
+ let t=p.http.post("https://oauth2.googleapis.com/token").form(&[("code",code.as_str()),("client_id",&cid),("client_secret",&secret),("redirect_uri",&format!("{}/account/google/callback",p.origin)),("grant_type","authorization_code"),("code_verifier",parts[1])]).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unauthorized())?.json::<Value>().await.map_err(|_|unavailable())?;
+ if !t["scope"].as_str().unwrap_or("").split_whitespace().any(|s|s=="https://www.googleapis.com/auth/gmail.send"){return Err(forbidden())}
+ let access=t["access_token"].as_str().ok_or_else(unauthorized)?;let refresh=t["refresh_token"].as_str().ok_or_else(unavailable)?;
+ let info=p.http.get("https://openidconnect.googleapis.com/v1/userinfo").bearer_auth(access).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unauthorized())?.json::<Value>().await.map_err(|_|unauthorized())?;
+ if info["email_verified"]!=true{return Err(unauthorized())}
+ let sender=info["email"].as_str().ok_or_else(unauthorized)?.to_lowercase();
+ if !safe_mailbox(&sender)||env("GMAIL_USER").is_some_and(|v|v.to_lowercase()!=sender){return Err(forbidden())}
+ let encrypted=mail_crypt(refresh,true)?;
+ sqlx::query("INSERT INTO vertice_v2.mail_credentials VALUES(1,$1,$2,$3) ON CONFLICT(id) DO UPDATE SET sender=EXCLUDED.sender,encrypted_refresh=EXCLUDED.encrypted_refresh,updated_at=EXCLUDED.updated_at").bind(sender).bind(encrypted).bind(now()).execute(&p.db).await.map_err(db_err)?;
+ let mut r=Redirect::to("/admin").into_response();
+ r.headers_mut().append(header::SET_COOKIE,HeaderValue::from_str(&format!("vrt_mail_oauth=; Path=/account/google; HttpOnly; SameSite=Lax; Max-Age=0{}",secure(p))).map_err(|_|unavailable())?);Ok(r)
+}
 fn safe_mailbox(s:&str)->bool {
  s.len()<=254 && s.is_ascii() && !s.bytes().any(|b| b<=32 || b==127 || b==b'<' || b==b'>' || b==b',' || b==b';' || b==b':' || b==b'"')
  && s.split('@').count()==2 && s.split('@').all(|v|!v.is_empty()) && s.split('@').nth(1).is_some_and(|v|v.contains('.'))
@@ -392,11 +469,10 @@ fn gmail_message(from:&str,to:&str,subject:&str,body:&str)->Result<String>{
  Ok(URL_SAFE_NO_PAD.encode(raw.as_bytes()))
 }
 async fn gmail_send(p:&Platform,email:&str,subject:&str,body:&str)->Result<()>{
- let from=env("GMAIL_USER").ok_or_else(unavailable)?;
+ let (from,client,secret,refresh)=if let Some((sender,refresh))=stored_mail(p).await? {
+ (sender,env("GOOGLE_CLIENT_ID").ok_or_else(unavailable)?,env("GOOGLE_CLIENT_SECRET").ok_or_else(unavailable)?,refresh)
+ } else {(env("GMAIL_USER").ok_or_else(unavailable)?,env("GMAIL_OAUTH_CLIENT_ID").ok_or_else(unavailable)?,env("GMAIL_OAUTH_CLIENT_SECRET").ok_or_else(unavailable)?,env("GMAIL_OAUTH_REFRESH_TOKEN").ok_or_else(unavailable)?)};
  let raw=gmail_message(&from,email,subject,body)?;
- let client=env("GMAIL_OAUTH_CLIENT_ID").ok_or_else(unavailable)?;
- let secret=env("GMAIL_OAUTH_CLIENT_SECRET").ok_or_else(unavailable)?;
- let refresh=env("GMAIL_OAUTH_REFRESH_TOKEN").ok_or_else(unavailable)?;
  let response=p.http.post("https://oauth2.googleapis.com/token")
  .form(&[("grant_type","refresh_token"),("client_id",client.as_str()),("client_secret",secret.as_str()),("refresh_token",refresh.as_str())])
  .send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unavailable())?
@@ -407,7 +483,7 @@ async fn gmail_send(p:&Platform,email:&str,subject:&str,body:&str)->Result<()>{
  Ok(())
 }
 async fn send_mail(p:&Platform,email:&str,subject:&str,body:&str)->Result<()>{
- if gmail_configured(){return gmail_send(p,email,subject,body).await}
+ if gmail_configured()||stored_mail(p).await?.is_some(){return gmail_send(p,email,subject,body).await}
  let url=env("VERTICE_MAIL_URL").ok_or_else(unavailable)?;let from=env("VERTICE_MAIL_FROM").ok_or_else(unavailable)?;let token=env("VERTICE_MAIL_TOKEN").ok_or_else(unavailable)?;
  p.http.post(url).bearer_auth(token).json(&json!({"from":from,"to":[email],"subject":subject,"text":body})).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unavailable())?;Ok(())
 }
@@ -417,7 +493,7 @@ async fn deliver_outbox(p:&Platform)->Result<()>{
  Ok(())
 }
 async fn issue_email_token(p:&Platform,uid:&str,email:&str,purpose:&str)->Result<()>{
- if !mail_configured(){return Err(unavailable())}
+ if !mail_configured(p).await{return Err(unavailable())}
  let mut tx=p.db.begin().await.map_err(db_err)?;
  sqlx::query("SELECT id FROM vertice_v2.users WHERE id=$1 FOR UPDATE").bind(uid).fetch_one(&mut *tx).await.map_err(db_err)?;
  let recent:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM vertice_v2.email_tokens WHERE user_id=$1 AND purpose=$2 AND expires_at>$3)").bind(uid).bind(purpose).bind(now()+25*60).fetch_one(&mut *tx).await.map_err(db_err)?;
@@ -432,9 +508,9 @@ async fn issue_email_token(p:&Platform,uid:&str,email:&str,purpose:&str)->Result
 }
 #[derive(Deserialize)] struct EmailRequest {email:String}
 async fn forgot(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<EmailRequest>)->Result<Json<Value>>{
- csrf(&p,&h)?;if !mail_configured(){return Err(unavailable())}
+ csrf(&p,&h)?;if !mail_configured(&p).await{return Err(unavailable())}
  let email=b.email.trim().to_lowercase();if email.len()>254{return Ok(Json(json!({"ok":true})))}
- if let Some(uid)=sqlx::query_scalar::<_,String>("SELECT id FROM vertice_v2.users WHERE email=$1 AND password_hash IS NOT NULL AND NOT blocked").bind(&email).fetch_optional(&p.db).await.map_err(db_err)?{let _=issue_email_token(&p,&uid,&email,"reset").await;}
+ if let Some(uid)=sqlx::query_scalar::<_,String>("SELECT id FROM vertice_v2.users WHERE email=$1 AND (password_hash IS NOT NULL OR google_sub IS NOT NULL) AND NOT blocked").bind(&email).fetch_optional(&p.db).await.map_err(db_err)?{let _=issue_email_token(&p,&uid,&email,"reset").await;}
  Ok(Json(json!({"ok":true})))
 }
 async fn request_verify(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
@@ -452,7 +528,7 @@ async fn confirm_email(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<Em
  let password=b.password.filter(|v|v.len()>=10&&v.len()<=256).ok_or_else(||bad("Password must have 10–256 characters"))?;
  let permit=p.auth_queue.clone().try_acquire_owned().map_err(|_|err(503,"busy","Try again shortly."))?;
  let hashed=tokio::task::spawn_blocking(move||{let _permit=permit;Argon2::default().hash_password(password.as_bytes(),&SaltString::generate(&mut OsRng)).map(|x|x.to_string()).map_err(|_|unavailable())}).await.map_err(|_|unavailable())??;
- sqlx::query("UPDATE vertice_v2.users SET password_hash=$2,verified=true WHERE id=$1 AND NOT blocked AND password_hash IS NOT NULL").bind(&uid).bind(hashed).execute(&mut *tx).await.map_err(db_err)?;
+ sqlx::query("UPDATE vertice_v2.users SET password_hash=$2,verified=true WHERE id=$1 AND NOT blocked").bind(&uid).bind(hashed).execute(&mut *tx).await.map_err(db_err)?;
  sqlx::query("DELETE FROM vertice_v2.sessions WHERE user_id=$1").bind(&uid).execute(&mut *tx).await.map_err(db_err)?;
  }else if purpose=="verify"{sqlx::query("UPDATE vertice_v2.users SET verified=true WHERE id=$1 AND NOT blocked").bind(&uid).execute(&mut *tx).await.map_err(db_err)?;}else{return Err(unauthorized())}
  tx.commit().await.map_err(db_err)?;Ok(Json(json!({"ok":true})))
@@ -771,7 +847,7 @@ pub fn router(p:Arc<Platform>)->Router<Arc<AppState>>{
  let admin_platform=p.clone();
  let mut pages=Router::new();
  for route in ["/","/home","/docs","/apis","/models","/pricing","/status","/changelog","/terms","/privacy","/login","/register","/forgot-password","/reset-password","/verify-email","/dashboard","/playground","/dashboard/{*page}","/admin","/admin/{*page}"]{pages=pages.route(route,get(page));}
- pages=pages.route("/v2/font.css",get(font_css)).route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/opencode.json",get(opencode)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/usage",get(usage)).route("/account/holiday",get(holiday)).route("/account/holiday/{day}",post(holiday_claim)).route("/account/owner/activate",post(activate_owner)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/cancel-subscription",post(cancel_subscription)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/insights",get(admin_insights)).route("/account/admin/actions",post(admin_action)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
+ pages=pages.route("/v2/font.css",get(font_css)).route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/opencode.json",get(opencode)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/password",post(change_password)).route("/account/admin/mail/connect",post(mail_connect)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/usage",get(usage)).route("/account/holiday",get(holiday)).route("/account/holiday/{day}",post(holiday_claim)).route("/account/owner/activate",post(activate_owner)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/cancel-subscription",post(cancel_subscription)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/insights",get(admin_insights)).route("/account/admin/actions",post(admin_action)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
  api.merge(pages.with_state::<Arc<AppState>>(p))
  .route("/account/admin/providers",get(move |State(state):State<Arc<AppState>>,h:HeaderMap|{let p=admin_platform.clone();async move{admin_providers(&p,&state,&h).await}}))
  .route("/catalog/models",get(public_models)).layer(middleware::from_fn(private_admin_cache))
