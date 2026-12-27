@@ -426,6 +426,18 @@ fn mail_crypt(value:&str,encrypt:bool)->Result<String>{
  }
 }
 async fn mail_configured(p:&Platform)->bool {gmail_configured()||stored_mail(p).await.ok().flatten().is_some()||(env("VERTICE_MAIL_URL").is_some()&&env("VERTICE_MAIL_TOKEN").is_some()&&env("VERTICE_MAIL_FROM").is_some())}
+async fn mail_status(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
+ require_admin(&p,&h).await?;
+ let sender=stored_mail(&p).await?.map(|v|v.0).or_else(||if gmail_configured(){env("GMAIL_USER")}else{None});
+ Ok(Json(json!({"configured":mail_configured(&p).await,"google_oauth_available":google_configured(),"sender":sender,"expected_sender":env("GMAIL_USER")})))
+}
+async fn mail_test(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
+ csrf(&p,&h)?;let uid=require_admin(&p,&h).await?;
+ let email:String=sqlx::query_scalar("SELECT email FROM vertice_v2.users WHERE id=$1").bind(uid).fetch_one(&p.db).await.map_err(db_err)?;
+ if !mail_configured(&p).await{return Err(err(503,"mail_not_connected","Conectá Gmail desde Administración antes de probar."))}
+ send_mail(&p,&email,"Prueba de Vértice","El envío de correo de Vértice está funcionando.").await?;
+ Ok(Json(json!({"ok":true})))
+}
 async fn mail_connect(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Response>{
  csrf(&p,&h)?;require_admin(&p,&h).await?;
  let cid=env("GOOGLE_CLIENT_ID").ok_or_else(unavailable)?;if !google_configured(){return Err(unavailable())}
@@ -847,7 +859,7 @@ pub fn router(p:Arc<Platform>)->Router<Arc<AppState>>{
  let admin_platform=p.clone();
  let mut pages=Router::new();
  for route in ["/","/home","/docs","/apis","/models","/pricing","/status","/changelog","/terms","/privacy","/login","/register","/forgot-password","/reset-password","/verify-email","/dashboard","/playground","/dashboard/{*page}","/admin","/admin/{*page}"]{pages=pages.route(route,get(page));}
- pages=pages.route("/v2/font.css",get(font_css)).route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/opencode.json",get(opencode)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/password",post(change_password)).route("/account/admin/mail/connect",post(mail_connect)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/usage",get(usage)).route("/account/holiday",get(holiday)).route("/account/holiday/{day}",post(holiday_claim)).route("/account/owner/activate",post(activate_owner)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/cancel-subscription",post(cancel_subscription)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/insights",get(admin_insights)).route("/account/admin/actions",post(admin_action)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
+ pages=pages.route("/v2/font.css",get(font_css)).route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/opencode.json",get(opencode)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/password",post(change_password)).route("/account/admin/mail/status",get(mail_status)).route("/account/admin/mail/test",post(mail_test)).route("/account/admin/mail/connect",post(mail_connect)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/usage",get(usage)).route("/account/holiday",get(holiday)).route("/account/holiday/{day}",post(holiday_claim)).route("/account/owner/activate",post(activate_owner)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/cancel-subscription",post(cancel_subscription)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/insights",get(admin_insights)).route("/account/admin/actions",post(admin_action)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
  api.merge(pages.with_state::<Arc<AppState>>(p))
  .route("/account/admin/providers",get(move |State(state):State<Arc<AppState>>,h:HeaderMap|{let p=admin_platform.clone();async move{admin_providers(&p,&state,&h).await}}))
  .route("/catalog/models",get(public_models)).layer(middleware::from_fn(private_admin_cache))
