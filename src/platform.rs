@@ -1,3 +1,5 @@
+#[path = "tools_public.rs"]
+mod tools_public;
 #[path = "media_public.rs"]
 mod media_public;
 use super::{ApiError, AppState};
@@ -20,7 +22,7 @@ const CATEGORIES: &[&str] = &["ai","download","alight-motion","search","canvas",
 
 #[derive(Clone)]
 pub struct Platform {
- db: PgPool, queue: Arc<Semaphore>, auth_queue: Arc<Semaphore>, http: reqwest::Client,
+ db: PgPool, queue: Arc<Semaphore>, auth_queue: Arc<Semaphore>, tools_queue: Arc<Semaphore>, http: reqwest::Client,
  origin: String, owner: String,
 }
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 }
@@ -42,7 +44,7 @@ impl Platform {
   sqlx::raw_sql(include_str!("platform.sql")).execute(&db).await?;
   let origin=std::env::var("VERTICE_PUBLIC_ORIGIN").unwrap_or_else(|_|"https://vertice-api-u7tm.onrender.com".into()).trim_end_matches('/').to_string();
   let owner=std::env::var("VERTICE_ADMIN_EMAIL").unwrap_or_default().to_lowercase();
-  let p=Arc::new(Self{db,queue:Arc::new(Semaphore::new(8)),auth_queue:Arc::new(Semaphore::new(2)),http:reqwest::Client::builder().timeout(Duration::from_secs(25)).redirect(reqwest::redirect::Policy::none()).build()?,origin,owner});
+  let p=Arc::new(Self{db,queue:Arc::new(Semaphore::new(8)),auth_queue:Arc::new(Semaphore::new(2)),tools_queue:Arc::new(Semaphore::new(1)),http:reqwest::Client::builder().timeout(Duration::from_secs(25)).redirect(reqwest::redirect::Policy::none()).build()?,origin,owner});
   let worker=p.clone(); tokio::spawn(async move {loop{
    tokio::time::sleep(Duration::from_secs(60)).await;
    if let Ok(rows)=sqlx::query("SELECT id FROM vertice_v2.reservations WHERE expires_at < $1 LIMIT 100").bind(now()).fetch_all(&worker.db).await {
@@ -76,12 +78,14 @@ fn endpoints()->Vec<Endpoint> {
  add!("POST","/v1/audio/transcriptions","ai",4,"Audio transcription",json!({"audio_base64":"","language":"es","filename":"audio.mp3"}),Some("VERTICE_SPEECH_URL"));
  for (path,title) in [("/v1/download/youtube","YouTube"),("/v1/download/tiktok","TikTok"),("/v1/download/instagram","Instagram"),("/v1/download/facebook","Facebook"),("/v1/download/twitter","X"),("/v1/download/pinterest","Pinterest"),("/v1/download/soundcloud","SoundCloud"),("/v1/download/reddit","Reddit")]{
  v.push(Endpoint{method:"GET",path,category:"download",cost:if title=="YouTube"{3}else{2},title,example:json!({"url":"","authorized":"true"}),provider:Some("VERTICE_DOWNLOAD_URL")});}
+ for (path,title) in [("/v1/download/resolve","Supported media URL"),("/v1/download/reels","Instagram Reels"),("/v1/download/vimeo","Vimeo"),("/v1/download/twitch","Twitch"),("/v1/download/bluesky","Bluesky"),("/v1/download/threads","Threads"),("/v1/download/tumblr","Tumblr"),("/v1/download/dailymotion","Dailymotion")]{
+ v.push(Endpoint{method:"GET",path,category:"download",cost:2,title,example:json!({"url":"","authorized":"true"}),provider:Some("VERTICE_DOWNLOAD_URL")});}
  add!("GET","/v1/download/drive","download",2,"Google Drive",json!({"url":"","authorized":"true"}),Some("VERTICE_DOWNLOAD_URL"));
  add!("POST","/v1/alight-motion/validate","alight-motion",1,"Validate exported XML",json!({"xml":"<scene title=\"Example\"/>"}),None);
  add!("POST","/v1/alight-motion/metadata","alight-motion",1,"Exported project metadata",json!({"xml":"<scene title=\"Example\"/>"}),None);
  add!("POST","/v1/alight-motion/process","alight-motion",5,"Process authorized export",json!({"xml":"<scene/>"}),Some("VERTICE_ALIGHT_URL"));
  add!("GET","/v1/search/github","search",1,"GitHub repositories",json!({"q":"rust axum"}),None);
- for (path,title) in [("/v1/search/web","Web"),("/v1/search/images","Images"),("/v1/search/youtube","Videos"),("/v1/search/music","Music"),("/v1/search/news","News"),("/v1/search/anime","Anime"),("/v1/search/movies","Movies")]{v.push(Endpoint{method:"GET",path,category:"search",cost:1,title,example:json!({"q":""}),provider:Some("VERTICE_SEARCH_URL")});}
+ for (path,title) in [("/v1/search/web","Web"),("/v1/search/images","Images"),("/v1/search/youtube","Videos"),("/v1/search/music","Music"),("/v1/search/news","News"),("/v1/search/anime","Anime"),("/v1/search/movies","Movies")]{v.push(Endpoint{method:"GET",path,category:"search",cost:1,title,example:json!({"q":"Argentina","limit":10}),provider:Some("VERTICE_SEARCH_URL")});}
  add!("POST","/v1/canvas/banner","canvas",2,"Text banner",json!({"text":"Vértice"}),None);
  add!("POST","/v1/canvas/quote","canvas",1,"Quote card",json!({"text":"Build more."}),None);
  for (path,title) in [("/v1/canvas/welcome","Welcome card"),("/v1/canvas/profile","Profile card"),("/v1/canvas/thumbnail","Text thumbnail"),("/v1/canvas/meme","Text meme"),("/v1/canvas/rankcard","Rank card")]{
@@ -110,7 +114,7 @@ fn endpoints()->Vec<Endpoint> {
  add!("GET","/v1/dev/npm/package","dev",1,"NPM package",json!({"name":"react"}),None);
  v
 }
-fn configured(e:&Endpoint)->bool {media_public::builtin(e.path)||e.provider.is_none_or(|k|std::env::var(k).ok().is_some_and(|v| !v.is_empty()))||e.path=="/v1/download/drive"||e.path=="/v1/download/tiktok"||e.path=="/v1/download/reddit"}
+fn configured(e:&Endpoint)->bool {tools_public::enabled(e.path)||media_public::builtin(e.path)||e.provider.is_none_or(|k|std::env::var(k).ok().is_some_and(|v| !v.is_empty()))||e.path=="/v1/download/drive"||e.path=="/v1/download/tiktok"||e.path=="/v1/download/reddit"}
 async fn catalog(State(p):State<Arc<Platform>>)->Result<Json<Value>> {
  let rows=sqlx::query("SELECT * FROM vertice_v2.endpoint_settings").fetch_all(&p.db).await.map_err(db_err)?;
  Ok(Json(json!({"google_configured":google_configured(),"categories":CATEGORIES,"endpoints":endpoints().iter().map(|e|{
@@ -664,9 +668,10 @@ async fn admin_endpoint(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<E
 fn val<'a>(data:&'a Value,key:&str)->Result<&'a str>{data[key].as_str().filter(|s|s.len()<=400_000).ok_or_else(||bad("Missing or invalid string parameter."))}
 fn xml_escape(s:&str)->String{s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;").replace('\'',"&apos;")}
 async fn general(State(p):State<Arc<Platform>>,req:Request)->Result<Json<Value>>{
- let path=req.uri().path().to_owned();let data=if req.method()==axum::http::Method::GET {let pairs:HashMap<String,String>=url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).into_owned().collect();json!(pairs)}else{let b=axum::body::to_bytes(req.into_body(),if path=="/v1/audio/transcriptions"{12*1024*1024}else{1024*1024}).await.map_err(|_|bad("Body too large."))?;serde_json::from_slice(&b).map_err(|_|bad("Invalid JSON"))?};
+ let path=req.uri().path().to_owned();let data=if req.method()==axum::http::Method::GET {let pairs:HashMap<String,String>=url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).into_owned().collect();json!(pairs)}else{let b=axum::body::to_bytes(req.into_body(),if path=="/v1/audio/transcriptions"||path.starts_with("/v1/tools/")||path.starts_with("/v1/media/"){12*1024*1024}else{1024*1024}).await.map_err(|_|bad("Body too large."))?;serde_json::from_slice(&b).map_err(|_|bad("Invalid JSON"))?};
  let e=endpoints().into_iter().find(|e|e.path==path).ok_or_else(||err(404,"not_found","Endpoint not found"))?;
  if path=="/v2/images/generations" {return media_public::image_v2(&p,&data).await.map(Json)}
+ if tools_public::enabled(&path)&&e.category!="download"{return tools_public::run(&p,&path,&data).await.map(Json)}
  if let Some(provider)=e.provider{
  if env(provider).is_none() && media_public::builtin(&path) {
   return match path.as_str() {
@@ -679,9 +684,13 @@ async fn general(State(p):State<Arc<Platform>>,req:Request)->Result<Json<Value>>
  if data["authorized"]!=true && data["authorized"]!="true"{return Err(bad("Confirm that you own or have authorization to download this content: authorized=true."))}
  let target=url::Url::parse(val(&data,"url")?).map_err(|_|bad("Invalid media URL"))?;
  if target.scheme()!="https"||!target.username().is_empty()||target.password().is_some(){return Err(bad("Use a public HTTPS media URL."))}
- let hosts:&[&str]=match path.as_str(){"/v1/download/drive"=>&["drive.google.com"],"/v1/download/youtube"=>&["youtube.com","youtu.be"],"/v1/download/tiktok"=>&["tiktok.com"],"/v1/download/instagram"=>&["instagram.com"],"/v1/download/facebook"=>&["facebook.com","fb.watch"],"/v1/download/twitter"=>&["x.com","twitter.com"],"/v1/download/pinterest"=>&["pinterest.com","pin.it"],"/v1/download/soundcloud"=>&["soundcloud.com"],"/v1/download/reddit"=>&["reddit.com","redd.it"],_=>&[]};
- if !target.host_str().is_some_and(|h|hosts.iter().any(|x|h==*x||h.ends_with(&format!(".{x}")))){return Err(bad("URL does not belong to the requested platform."))}
+ let hosts:&[&str]=match path.as_str(){"/v1/download/drive"=>&["drive.google.com"],"/v1/download/youtube"=>&["youtube.com","youtu.be"],"/v1/download/tiktok"=>&["tiktok.com"],"/v1/download/instagram"=>&["instagram.com"],"/v1/download/facebook"=>&["facebook.com","fb.watch"],"/v1/download/twitter"=>&["x.com","twitter.com"],"/v1/download/pinterest"=>&["pinterest.com","pin.it"],"/v1/download/soundcloud"=>&["soundcloud.com"],"/v1/download/reddit"=>&["reddit.com","redd.it"],"/v1/download/reels"=>&["instagram.com"],
+ "/v1/download/vimeo"=>&["vimeo.com"],"/v1/download/twitch"=>&["twitch.tv"],
+ "/v1/download/bluesky"=>&["bsky.app"],"/v1/download/threads"=>&["threads.net","threads.com"],
+ "/v1/download/tumblr"=>&["tumblr.com"],"/v1/download/dailymotion"=>&["dailymotion.com","dai.ly"],_=>&[]};
+ if path!="/v1/download/resolve"&&!target.host_str().is_some_and(|h|hosts.iter().any(|x|h==*x||h.ends_with(&format!(".{x}")))){return Err(bad("URL does not belong to the requested platform."))}
  }
+ if tools_public::enabled(&path){return tools_public::run(&p,&path,&data).await.map(Json)}
  if path=="/v1/download/reddit"&&env(provider).is_none(){
  let input=url::Url::parse(val(&data,"url")?).map_err(|_|bad("Invalid Reddit URL"))?;
  let segments:Vec<&str>=input.path_segments().map(|x|x.collect()).unwrap_or_default();
