@@ -30,7 +30,7 @@ fn token() -> String { let mut v=[0u8;32]; rand::thread_rng().fill_bytes(&mut v)
 fn id() -> String { uuid::Uuid::new_v4().to_string() }
 fn hash(v: &str) -> String { hex::encode(Sha256::digest(v.as_bytes())) }
 fn err(status:u16, code:&str, message:&str)->ApiError { ApiError::new(status,code,message) }
-fn db_err(_:sqlx::Error)->ApiError {err(503,"database_unavailable","Database temporarily unavailable.")}
+fn db_err(e:sqlx::Error)->ApiError { eprintln!("[vertice-db] {}", match &e { sqlx::Error::Database(d)=>format!("code={} message={}",d.code().unwrap_or_default(),d.message()), _=>e.to_string() }); err(503,"database_unavailable","Database temporarily unavailable.") }
 fn bad(s:&str)->ApiError {err(400,"invalid_request",s)}
 fn unauthorized()->ApiError {err(401,"unauthorized","Valid credentials required.")}
 fn forbidden()->ApiError {err(403,"forbidden","Permission denied.")}
