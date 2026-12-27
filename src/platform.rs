@@ -497,7 +497,7 @@ async fn issue_email_token(p:&Platform,uid:&str,email:&str,purpose:&str)->Result
  let mut tx=p.db.begin().await.map_err(db_err)?;
  sqlx::query("SELECT id FROM vertice_v2.users WHERE id=$1 FOR UPDATE").bind(uid).fetch_one(&mut *tx).await.map_err(db_err)?;
  let recent:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM vertice_v2.email_tokens WHERE user_id=$1 AND purpose=$2 AND expires_at>$3)").bind(uid).bind(purpose).bind(now()+25*60).fetch_one(&mut *tx).await.map_err(db_err)?;
- if recent{return Ok(())}
+ if recent{return Err(err(429,"email_cooldown","Please wait 5 minutes before requesting another email."))}
  let t=token();sqlx::query("DELETE FROM vertice_v2.email_tokens WHERE user_id=$1 AND purpose=$2").bind(uid).bind(purpose).execute(&mut *tx).await.map_err(db_err)?;
  sqlx::query("INSERT INTO vertice_v2.email_tokens VALUES($1,$2,$3,$4)").bind(hash(&t)).bind(uid).bind(purpose).bind(now()+30*60).execute(&mut *tx).await.map_err(db_err)?;
  tx.commit().await.map_err(db_err)?;
@@ -514,8 +514,8 @@ async fn forgot(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<EmailRequ
  Ok(Json(json!({"ok":true})))
 }
 async fn request_verify(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
- csrf(&p,&h)?;let uid=user(&p,&h).await?;let r=sqlx::query("SELECT email,verified FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&p.db).await.map_err(db_err)?;
- if !r.get::<bool,_>("verified"){issue_email_token(&p,&uid,&r.get::<String,_>("email"),"verify").await?;}
+ csrf(&p,&h)?;let uid=user(&p,&h).await?;let r=sqlx::query("SELECT email FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&p.db).await.map_err(db_err)?;
+ issue_email_token(&p,&uid,&r.get::<String,_>("email"),"verify").await?;
  Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)] struct EmailToken {token:String,password:Option<String>}
