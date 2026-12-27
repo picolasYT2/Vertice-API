@@ -234,7 +234,7 @@ fn read_int_env(name: &str, fallback: u64, maximum: u64) -> Result<u64, String> 
 
 fn read_config() -> Result<Config, String> {
     let mut providers = Vec::new();
-    for id in ["gpt", "gemini", "nvidia", "notrack", "ovh", "aihorde", "quotum"] {
+    for id in ["gpt", "gemini", "nvidia", "notrack", "ovh", "aihorde", "quotum", "poixe"] {
         let prefix = id.to_ascii_uppercase().replace('-', "_");
         let key = if id == "nvidia" || id == "ovh" {
             std::env::var("OVH_AI_ENDPOINTS_ACCESS_TOKEN").ok()
@@ -244,7 +244,9 @@ fn read_config() -> Result<Config, String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-        let base = if id == "aihorde" {
+        let base = if id == "poixe" {
+            key.as_ref().map(|_| "https://api.poixe.com/v1".to_string())
+        } else if id == "aihorde" {
             Some("https://oai.aihorde.net/v1".to_string())
         } else if id == "notrack" {
             key.as_ref().map(|_| "https://api.notrack.ai/v1".to_string())
@@ -751,6 +753,7 @@ async fn load_regular_catalog(
                     let mut models = Vec::new();
                     for entry in arr {
                         let Some(id) = entry.get("id").and_then(|v| v.as_str()) else { continue };
+
                         if id.is_empty() || (provider.id != "quotum" && is_qwen_model(id)) {
                             continue;
                         }
@@ -770,7 +773,7 @@ async fn load_regular_catalog(
                                 id: if provider.id == "gpt" {
                                     GPT_ALIAS.to_string()
                                 } else {
-                                    format!("{}/{id}", provider.id)
+                                    if provider.id == "poixe" && !id.ends_with(":free") { format!("poixe/{id}:free") } else { format!("{}/{id}", provider.id) }
                                 },
                                 object: "model",
                                 created: 0,
