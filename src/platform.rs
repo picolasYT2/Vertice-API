@@ -67,6 +67,9 @@ struct Endpoint {method:&'static str,path:&'static str,category:&'static str,cos
 fn endpoints()->Vec<Endpoint> {
  let mut v=vec![];
  macro_rules! add {($m:literal,$p:literal,$c:literal,$cost:literal,$t:literal,$example:expr,$env:expr)=>{v.push(Endpoint{method:$m,path:$p,category:$c,cost:$cost,title:$t,example:$example,provider:$env});}}
+ add!("GET","/v1/quotum/models","ai",0,"Quotum model catalog",json!({}),Some("QUOTUM_API_KEY"));
+ for (path,title) in [("/v1/quotum/images/generations","Quotum images"),("/v1/quotum/image/edit","Quotum inpaint"),("/v1/quotum/video/generate","Quotum video"),("/v1/quotum/audio/music","Quotum music"),("/v1/quotum/audio/speech","Quotum speech"),("/v1/quotum/audio/transcriptions","Quotum transcription"),("/v1/quotum/embeddings","Quotum embeddings"),("/v1/quotum/upscale","Quotum upscale")] {
+ v.push(Endpoint{method:"POST",path,category:"ai",cost:10,title,example:json!({"model":"","input":""}),provider:Some("QUOTUM_API_KEY")});}
  add!("GET","/v1/models","ai",0,"Models",json!({}),None);
  add!("POST","/v1/chat/completions","ai",1,"Chat completions",json!({"model":"","messages":[{"role":"user","content":"Hola"}],"stream":false}),None);
  add!("POST","/v1/images/generations","ai",10,"Image generator v1",json!({"prompt":"Landscape"}),Some("VERTICE_IMAGE_URL"));
@@ -754,6 +757,25 @@ async fn admin_endpoint(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<E
 }
 fn val<'a>(data:&'a Value,key:&str)->Result<&'a str>{data[key].as_str().filter(|s|s.len()<=400_000).ok_or_else(||bad("Missing or invalid string parameter."))}
 fn xml_escape(s:&str)->String{s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;").replace('\'',"&apos;")}
+async fn quotum(State(p):State<Arc<Platform>>,req:Request)->Result<Response>{
+ let path=req.uri().path().strip_prefix("/v1/quotum/").ok_or_else(||bad("Invalid path"))?.to_string();
+ let allowed=["models","images/generations","image/edit","video/generate","audio/music","audio/speech","audio/transcriptions","embeddings","upscale"];
+ if !allowed.contains(&path.as_str()){return Err(bad("Invalid Quotum endpoint"))}
+ let key=env("QUOTUM_API_KEY").ok_or_else(unavailable)?;
+ let base=env("QUOTUM_BASE_URL").unwrap_or_else(||"https://api.quotum.org/v1".into());
+ let url=format!("{}/{}",base.trim_end_matches('/'),path);
+ let mut upstream=if path=="models"{p.http.get(url)}else{
+  let bytes=axum::body::to_bytes(req.into_body(),12*1024*1024).await.map_err(|_|bad("Body too large"))?;
+  let mut data:Value=serde_json::from_slice(&bytes).map_err(|_|bad("Invalid JSON"))?;
+  if let Some(m)=data.get("model").and_then(Value::as_str){if let Some(raw)=m.strip_prefix("quotum/"){data["model"]=json!(raw);}}
+  p.http.post(url).json(&data)
+ };
+ upstream=upstream.bearer_auth(key);
+ let response=upstream.send().await.map_err(|_|err(502,"provider_error","Quotum unavailable"))?;
+ let status=response.status();let ct=response.headers().get(header::CONTENT_TYPE).cloned();
+ let mut result=Response::new(Body::from_stream(response.bytes_stream()));*result.status_mut()=status;
+ if let Some(ct)=ct{result.headers_mut().insert(header::CONTENT_TYPE,ct);}Ok(result)
+}
 async fn general(State(p):State<Arc<Platform>>,req:Request)->Result<Json<Value>>{
  let path=req.uri().path().to_owned();let data=if req.method()==axum::http::Method::GET {let pairs:HashMap<String,String>=url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).into_owned().collect();json!(pairs)}else{let b=axum::body::to_bytes(req.into_body(),if path=="/v1/audio/transcriptions"||path.starts_with("/v1/tools/")||path.starts_with("/v1/media/"){12*1024*1024}else{1024*1024}).await.map_err(|_|bad("Body too large."))?;serde_json::from_slice(&b).map_err(|_|bad("Invalid JSON"))?};
  let e=endpoints().into_iter().find(|e|e.path==path).ok_or_else(||err(404,"not_found","Endpoint not found"))?;
@@ -853,7 +875,7 @@ async fn private_admin_cache(req:Request,next:Next)->Response{
 }
 pub fn router(p:Arc<Platform>)->Router<Arc<AppState>>{
  let mut generic=Router::new();
- for e in endpoints().into_iter().filter(|e|!["/v1/models","/v1/chat/completions","/v1/audio/speech","/v1/audio/transcriptions"].contains(&e.path)){generic=if e.method=="GET"{generic.route(e.path,get(general))}else{generic.route(e.path,post(general))};}
+ for e in endpoints().into_iter().filter(|e|!["/v1/models","/v1/chat/completions","/v1/audio/speech","/v1/audio/transcriptions"].contains(&e.path)){generic=if e.path.starts_with("/v1/quotum/"){if e.method=="GET"{generic.route(e.path,get(quotum))}else{generic.route(e.path,post(quotum))}}else if e.method=="GET"{generic.route(e.path,get(general))}else{generic.route(e.path,post(general))};}
  let api=Router::<Arc<AppState>>::new().route("/v1/models",get(super::models_endpoint)).route("/v1/chat/completions",post(super::chat_completions_endpoint)).merge(Router::new().route("/v1/audio/speech",post(media_public::speech)).route("/v1/audio/transcriptions",post(media_public::transcription).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024))).with_state::<Arc<AppState>>(p.clone())).merge(generic.with_state::<Arc<AppState>>(p.clone())).route_layer(middleware::from_fn_with_state(p.clone(),gate));
  let admin_platform=p.clone();
  let mut pages=Router::new();

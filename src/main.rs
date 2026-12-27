@@ -234,7 +234,7 @@ fn read_int_env(name: &str, fallback: u64, maximum: u64) -> Result<u64, String> 
 
 fn read_config() -> Result<Config, String> {
     let mut providers = Vec::new();
-    for id in ["gpt", "gemini", "nvidia", "notrack", "ovh", "aihorde"] {
+    for id in ["gpt", "gemini", "nvidia", "notrack", "ovh", "aihorde", "quotum"] {
         let prefix = id.to_ascii_uppercase().replace('-', "_");
         let key = if id == "nvidia" || id == "ovh" {
             std::env::var("OVH_AI_ENDPOINTS_ACCESS_TOKEN").ok()
@@ -447,7 +447,7 @@ enum RouteTarget {
 }
 
 async fn resolve_model(state: &AppState, model_id: &str) -> Result<RouteTarget, ApiError> {
-    if is_qwen_model(model_id) {
+    if is_qwen_model(model_id) && !model_id.starts_with("quotum/") {
         return Err(ApiError::new(404, "model_not_found", "Ese modelo no está habilitado."));
     }
     if let Some(free) = free_model_route(&state.free_providers, model_id).await {
@@ -751,9 +751,10 @@ async fn load_regular_catalog(
                     let mut models = Vec::new();
                     for entry in arr {
                         let Some(id) = entry.get("id").and_then(|v| v.as_str()) else { continue };
-                        if id.is_empty() || is_qwen_model(id) {
+                        if id.is_empty() || (provider.id != "quotum" && is_qwen_model(id)) {
                             continue;
                         }
+                        if provider.id == "quotum" && (entry.get("type").and_then(Value::as_str) != Some("text") || entry.get("available").and_then(Value::as_bool) == Some(false)) { continue; }
                         if let Some(allowed) = &provider.allowed_models {
                             if !allowed.contains(id) {
                                 continue;
