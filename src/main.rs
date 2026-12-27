@@ -458,13 +458,14 @@ async fn resolve_model(state: &AppState, model_id: &str) -> Result<RouteTarget, 
             fallbacks: free.fallbacks,
         });
     }
-    // Public Poixe aliases resolve internally to the free upstream route.
-    if !model_id.contains('/') && model_id != GPT_ALIAS {
-        if let Some(provider) = state.config.providers.iter().find(|p| p.id == "poixe") {
+    // Catalog IDs may themselves contain slashes. Resolve the complete Poixe
+    // alias before interpreting a slash as a provider separator.
+    if model_id != GPT_ALIAS && !model_id.starts_with("poixe/") {
+        if let Some(provider) = state.config.providers.iter().find(|p| p.id == "poixe" && p.enabled) {
             let (_, catalog, _) = load_regular_catalog(&state.client, provider, state.config.catalog_timeout_ms).await;
-            if catalog.iter().any(|m| m.id == model_id) {
-                let upstream = if model_id.ends_with(":free") { model_id.to_string() } else { format!("{model_id}:free") };
-                return Ok(RouteTarget::Regular { provider: provider.clone(), model: upstream });
+            let alias = model_id.strip_suffix(":free").unwrap_or(model_id);
+            if catalog.iter().any(|m| m.id == alias) {
+                return Ok(RouteTarget::Regular { provider: provider.clone(), model: format!("{alias}:free") });
             }
         }
     }
@@ -497,6 +498,14 @@ async fn resolve_model(state: &AppState, model_id: &str) -> Result<RouteTarget, 
             "provider_disabled",
             format!("El proveedor {} todavía no está configurado.", provider.id),
         ));
+    }
+    if provider.id == "poixe" {
+        let alias = requested_model.strip_suffix(":free").unwrap_or(requested_model);
+        let (_, catalog, _) = load_regular_catalog(&state.client, &provider, state.config.catalog_timeout_ms).await;
+        if !catalog.iter().any(|m| m.id == alias) {
+            return Err(ApiError::new(404, "model_not_found", "Ese modelo gratuito no está disponible."));
+        }
+        return Ok(RouteTarget::Regular { provider, model: format!("{alias}:free") });
     }
     if let Some(allowed) = &provider.allowed_models {
         if !allowed.contains(requested_model) {
@@ -695,6 +704,16 @@ async fn call_provider_raw(
         }
         return Err(err);
     }
+    if provider_id == "poixe" {
+        if matches!(status, 401 | 403) {
+            return Err(ApiError::new(503, "provider_credentials",
+                "El servicio del modelo rechazó la credencial o no tiene cuota disponible."));
+        }
+        if status >= 500 {
+            return Err(ApiError::new(503, "provider_unavailable",
+                "El servicio del modelo falló temporalmente. Probá otro modelo."));
+        }
+    }
     if is_free_provider || matches!(status, 400 | 404 | 413 | 422) {
         if matches!(status, 400 | 404 | 413 | 422) {
             return Err(ApiError::new(
@@ -709,6 +728,57 @@ async fn call_provider_raw(
         "provider_error",
         format!("{provider_id} devolvió HTTP {status}."),
     ))
+}
+
+// Poixe lists paid and free variants under the same base ID. Only expose
+// configured candidates that actually answer using the free variant.
+async fn verify_poixe_catalog(
+    client: &Client,
+    provider: &RegularProvider,
+    entries: &[Value],
+    timeout_ms: u64,
+) -> HashSet<String> {
+    let defaults = "gpt-4o-mini,gemini-2.5-flash,gpt-5";
+    let configured = std::env::var("POIXE_MODELS").unwrap_or_else(|_| defaults.to_string());
+    let wanted: HashSet<String> = configured.split(',')
+        .map(|s| s.trim().trim_end_matches(":free").to_string())
+        .filter(|s| !s.is_empty()).collect();
+    let candidates: HashSet<String> = entries.iter()
+        .filter_map(|e| e.get("id").and_then(Value::as_str))
+        .map(|id| id.trim_end_matches(":free").to_string())
+        .filter(|id| wanted.contains(id) && !is_qwen_model(id))
+        .collect();
+    let results = futures_util::stream::iter(candidates.into_iter().map(|id| async move {
+        let Some(base) = provider.url.as_ref() else { return None };
+        let timeout = Duration::from_millis(timeout_ms.min(30_000));
+        for streaming in [false, true] {
+            let body = serde_json::json!({
+                "model": format!("{id}:free"),
+                "messages": [{"role": "user", "content": "Reply OK"}],
+                "stream": streaming
+            });
+            let response = call_provider_raw(client, "poixe", base, provider.key.as_deref(),
+                false, "chat/completions", timeout, Some(body), None, None).await.ok()?;
+            if streaming {
+                let is_sse = response.headers().get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
+                if !is_sse { return None; }
+                let mut stream = response.bytes_stream();
+                let mut data = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    data.extend_from_slice(&chunk.ok()?);
+                    if data.windows(9).any(|w| w == b"\"choices\"") { break; }
+                    if data.len() > 16384 { return None; }
+                }
+                if !data.windows(9).any(|w| w == b"\"choices\"") { return None; }
+            } else {
+                let json: Value = response.json().await.ok()?;
+                if !has_completion(&json) { return None; }
+            }
+        }
+        Some(id)
+    })).buffer_unordered(3).collect::<Vec<_>>().await;
+    results.into_iter().flatten().collect()
 }
 
 async fn load_regular_catalog(
@@ -759,11 +829,17 @@ async fn load_regular_catalog(
         Ok(resp) => match resp.json::<Value>().await {
             Ok(val) => {
                 if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+                    let verified_poixe = if provider.id == "poixe" {
+                        Some(verify_poixe_catalog(client, provider, arr, timeout_ms).await)
+                    } else { None };
                     let mut seen = HashSet::new();
                     let mut models = Vec::new();
                     for entry in arr {
                         let Some(id) = entry.get("id").and_then(|v| v.as_str()) else { continue };
 
+                        if let Some(verified) = &verified_poixe {
+                            if !verified.contains(id.trim_end_matches(":free")) { continue; }
+                        }
                         if id.is_empty() || (provider.id != "quotum" && is_qwen_model(id)) {
                             continue;
                         }
@@ -778,12 +854,12 @@ async fn load_regular_catalog(
                         {
                             continue;
                         }
-                        if seen.insert(id.to_string()) {
+                        if seen.insert(if provider.id == "poixe" { id.trim_end_matches(":free").to_string() } else { id.to_string() }) {
                             models.push(ModelMeta {
                                 id: if provider.id == "gpt" {
                                     GPT_ALIAS.to_string()
                                 } else {
-                                    if provider.id == "poixe" && !id.ends_with(":free") { id.to_string() } else { format!("{}/{id}", provider.id) }
+                                    if provider.id == "poixe" { id.trim_end_matches(":free").to_string() } else { format!("{}/{id}", provider.id) }
                                 },
                                 object: "model",
                                 created: 0,
@@ -800,7 +876,7 @@ async fn load_regular_catalog(
                     *guard = Some(RegularCatalog {
                         state: st.clone(),
                         models: models.clone(),
-                        expires_at: now_ms() + CATALOG_TTL_MS,
+                        expires_at: now_ms() + if provider.id == "poixe" { 900_000 } else { CATALOG_TTL_MS },
                         error: None,
                     });
                     (st, models, None)
