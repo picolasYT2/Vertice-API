@@ -292,8 +292,7 @@ async fn keys(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
 async fn create_key(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<NewKey>)->Result<Json<Value>>{
  csrf(&p,&h)?;let uid=user(&p,&h).await?;if b.name.trim().is_empty() || b.name.len()>80||b.scopes.is_empty()||b.scopes.iter().any(|s|!CATEGORIES.contains(&s.as_str())){return Err(bad("Invalid key name or scopes"))}
  let mut tx=p.db.begin().await.map_err(db_err)?;let balance=refresh(&mut tx,&uid,false).await?;
- let verified:bool=sqlx::query_scalar("SELECT verified FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
- if !verified{return Err(err(403,"email_verification_required","Verify your email before creating API keys."))}
+ // Email verification is temporarily optional for API key creation.
  let n:i64=sqlx::query_scalar("SELECT COUNT(*) FROM vertice_v2.keys WHERE user_id=$1").bind(&uid).fetch_one(&mut *tx).await.map_err(db_err)?;
  if n>=if balance.premium{20}else{3}{return Err(err(409,"key_limit","API key limit reached."))}
  let key=format!("vrt_{}",token());let kid=id();let suffix=&key[key.len()-4..];
