@@ -33,11 +33,20 @@ const navGroups=[
 function returnPath(){const p=query.get('next');return p&&/^\/dashboard(?:\/[^?]*)?(?:\?.*)?$/.test(p)&&!p.includes('\\')?p:'/dashboard'}
 function loginRequired(){location.replace('/login?next='+encodeURIComponent(location.pathname+location.search))}
 // The publisher's Social Bar and Popunder units run only for signed-in Free accounts.
+// Publisher-provided Adsterra Popunder and Social Bar.
 function mountFreeAds(){
  if(!me||me.premium||loc.startsWith('/admin'))return;
- for(const src of ['https://bauval.org/14/4e69338a76f28a38096aeed3943bfebf','https://abscloud.org/1/c1da8223f5c828f5b15930c0c68c102d']){
+ const units=[
+  ['Popunder','https://bauval.org/14/4e69338a76f28a38096aeed3943bfebf'],
+  ['Social Bar','https://abscloud.org/1/c1da8223f5c828f5b15930c0c68c102d']
+ ];
+ for(const [name,src] of units){
   if([...document.scripts].some(script=>script.src===src))continue;
-  const script=document.createElement('script');script.async=true;script.dataset.cfasync='false';script.src=src;document.body.appendChild(script);
+  const script=document.createElement('script');
+  script.setAttribute('data-cfasync','false');
+  script.async=true;script.src=src;
+  script.addEventListener('error',()=>console.warn('Adsterra '+name+' could not load'));
+  document.body.appendChild(script);
  }
 }
 function dashboard(content){
