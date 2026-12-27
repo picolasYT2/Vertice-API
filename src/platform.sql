@@ -72,3 +72,16 @@ ALTER TABLE vertice_v2.usage_daily ADD COLUMN IF NOT EXISTS latency_sum_ms bigin
 ALTER TABLE vertice_v2.usage_daily ADD COLUMN IF NOT EXISTS latency_samples bigint NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS vertice_v2.holiday_claims (user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE, day bigint NOT NULL CHECK(day BETWEEN 1 AND 7), PRIMARY KEY(user_id,day));
+
+-- Login access history is retained for 30 days.
+CREATE TABLE IF NOT EXISTS vertice_v2.account_access (
+ user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
+ ip text NOT NULL, country text NOT NULL DEFAULT '', region text NOT NULL DEFAULT '',
+ last_seen bigint NOT NULL, logins bigint NOT NULL DEFAULT 1,
+ PRIMARY KEY(user_id,ip,country,region)
+);
+CREATE INDEX IF NOT EXISTS account_access_recent ON vertice_v2.account_access(last_seen);
+CREATE TABLE IF NOT EXISTS vertice_v2.admin_audit (
+ id bigserial PRIMARY KEY, actor text NOT NULL, target text NOT NULL,
+ action text NOT NULL, created_at bigint NOT NULL
+);
