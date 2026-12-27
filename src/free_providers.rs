@@ -23,6 +23,9 @@ const FREE_MODEL_PLAN: &[&str] = &[
 const FINAL_FREE_PLAN: &[&str] = &["openai/gpt-6-luna", "deepseek/deepseek-v4-flash"];
 
 const NEW_SOURCES: &[&str] = &[
+    "meganova",
+    "beizhi",
+    "origincoder",
     "freemodel",
     "finalrouter",
     "unorouter",
@@ -60,6 +63,9 @@ const RYNA_MODELS: &[&str] = &[
 ];
 
 const SOURCES: &[(&str, &str, &str)] = &[
+    ("meganova", "https://api.meganova.ai/v1/", "MEGANOVA_API_KEY"),
+    ("beizhi", "https://beizhi.dedyn.io/v1/", "BEIZHI_API_KEY"),
+    ("origincoder", "https://origincoder.com/v1/", "ORIGINCODER_API_KEY"),
     ("inferaft", "https://inferaft.com/v1/", "INFERAFT_API_KEY"),
     ("apinex", "https://api.apinex.bond/v1/", "APINEX_API_KEY"),
     ("ryna", "https://router.rynaqrtz.my.id/v1/", "RYNA_API_KEY"),
@@ -128,6 +134,29 @@ fn is_free(source: &str, entry: &Value) -> bool {
     }
     if !valid_model_id(id, 180) || is_qwen_model(id) {
         return false;
+    }
+    if source == "meganova" {
+        let chat = entry.pointer("/capabilities/chat_completions").and_then(Value::as_bool) == Some(true);
+        let text = entry.pointer("/architecture/output_modalities").and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("text")));
+        let free_tag = entry.get("tags").and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("free")));
+        let rates = entry.get("pricing").and_then(Value::as_object);
+        return chat && text && free_tag && !is_qwen_model(id)
+            && rates.is_some_and(|r| is_zero_val(r.get("prompt"))
+                && is_zero_val(r.get("completion"))
+                && r.values().all(|v| v.is_null() || is_zero_val(Some(v))))
+            && !contains_ci_any(id, &["embed", "rerank", "web-search", "audio", "speech", "image"]);
+    }
+    if matches!(source, "beizhi" | "origincoder") {
+        // Do not assume that signup credits or a zero model_price mean free inference.
+        // Only accept an explicitly free endpoint with zero published token rates.
+        return id.ends_with(":free")
+            && is_zero_val(entry.pointer("/pricing/prompt"))
+            && is_zero_val(entry.pointer("/pricing/completion"))
+            && entry.get("pricing").and_then(Value::as_object)
+                .is_some_and(|r| r.values().all(|v| v.is_null() || is_zero_val(Some(v))))
+            && !contains_ci_any(id, &["embed", "rerank", "audio", "speech", "image"]);
     }
     if source == "pollinations" {
         return !contains_ci_any(id, &["embed", "rerank", "audio", "image", "speech", "video"]);
@@ -1012,6 +1041,23 @@ pub async fn verified_free_models(provider: &FreeProvider) -> Vec<ModelMeta> {
 mod silvrai_tests {
     use super::is_free;
     use serde_json::json;
+    #[test]
+    fn meganova_requires_free_text_chat_and_zero_rates() {
+        let model = json!({"id":"meganova-ai/manta-mini-1.0","tags":["free"],
+            "capabilities":{"chat_completions":true},
+            "architecture":{"output_modalities":["text"]},
+            "pricing":{"prompt":"0.0000","completion":"0","request":"0.00"}});
+        assert!(is_free("meganova", &model));
+        let mut paid = model.clone();
+        paid["pricing"]["request"] = json!("0.01");
+        assert!(!is_free("meganova", &paid));
+        let mut untagged = model.clone();
+        untagged["tags"] = json!([]);
+        assert!(!is_free("meganova", &untagged));
+        assert!(!is_free("beizhi", &model));
+        assert!(!is_free("origincoder", &model));
+    }
+
     #[test]
     fn only_zero_priced_chat_models_are_free() {
         let zero = json!({"input_per_million_usd":0.0,"output_per_million_usd":0.0});
