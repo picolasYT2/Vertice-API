@@ -693,11 +693,11 @@ async fn admin_users(State(p):State<Arc<Platform>>,h:HeaderMap,Query(q):Query<Ad
 async fn admin_insights(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
  require_admin(&p,&h).await?;
  let t=now();
- let totals=sqlx::query("SELECT COUNT(*) FILTER(WHERE created_at >= $1) week,COUNT(*) FILTER(WHERE created_at >= $2) month,COUNT(*) FILTER(WHERE verified) verified,COUNT(*) FILTER(WHERE blocked) blocked,COALESCE(SUM(successes),0)::bigint successes FROM vertice_v2.users").bind(t-7*DAY).bind(t-30*DAY).fetch_one(&p.db).await.map_err(db_err)?;
+ let totals=sqlx::query("SELECT COUNT(*) FILTER(WHERE created_at >= $1) count_week,COUNT(*) FILTER(WHERE created_at >= $2) count_month,COUNT(*) FILTER(WHERE verified) verified,COUNT(*) FILTER(WHERE blocked) blocked,COALESCE(SUM(successes),0)::bigint successes FROM vertice_v2.users").bind(t-7*DAY).bind(t-30*DAY).fetch_one(&p.db).await.map_err(db_err)?;
  let regions=sqlx::query("SELECT country,region,COUNT(DISTINCT user_id) n FROM vertice_v2.account_access WHERE last_seen >= $1 AND country<>'' GROUP BY country,region ORDER BY n DESC LIMIT 50").bind(t-30*DAY).fetch_all(&p.db).await.map_err(db_err)?;
  let accesses=sqlx::query("SELECT a.user_id,u.email,a.ip,a.country,a.region,a.last_seen,a.logins FROM vertice_v2.account_access a JOIN vertice_v2.users u ON u.id=a.user_id ORDER BY a.last_seen DESC LIMIT 100").fetch_all(&p.db).await.map_err(db_err)?;
  let audit=sqlx::query("SELECT actor,target,action,created_at FROM vertice_v2.admin_audit ORDER BY id DESC LIMIT 100").fetch_all(&p.db).await.map_err(db_err)?;
- Ok(Json(json!({"new_7d":totals.get::<i64,_>("week"),"new_30d":totals.get::<i64,_>("month"),"verified":totals.get::<i64,_>("verified"),"blocked":totals.get::<i64,_>("blocked"),"successful_requests":totals.get::<i64,_>("successes"),
+ Ok(Json(json!({"new_7d":totals.get::<i64,_>("count_week"),"new_30d":totals.get::<i64,_>("count_month"),"verified":totals.get::<i64,_>("verified"),"blocked":totals.get::<i64,_>("blocked"),"successful_requests":totals.get::<i64,_>("successes"),
  "regions":regions.iter().map(|r|json!({"country":r.get::<String,_>("country"),"region":r.get::<String,_>("region"),"accounts":r.get::<i64,_>("n")})).collect::<Vec<_>>(),
  "accesses":accesses.iter().map(|r|json!({"email":r.get::<String,_>("email"),"ip":r.get::<String,_>("ip"),"country":r.get::<String,_>("country"),"region":r.get::<String,_>("region"),"last_seen":r.get::<i64,_>("last_seen"),"logins":r.get::<i64,_>("logins")})).collect::<Vec<_>>(),
  "audit":audit.iter().map(|r|json!({"actor":r.get::<String,_>("actor"),"target":r.get::<String,_>("target"),"action":r.get::<String,_>("action"),"created_at":r.get::<i64,_>("created_at")})).collect::<Vec<_>>()})))

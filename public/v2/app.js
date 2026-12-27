@@ -110,7 +110,7 @@ async function adminPage(){
  for(const [selector,action] of [['#self-credits','credits'],['#self-premium','premium']]){$(selector).onsubmit=async e=>{e.preventDefault();let amount=Number(new FormData(e.target).get('amount'));if(!confirm('¿Aplicar a tu cuenta?'))return;let btn=e.target.querySelector('button');btn.disabled=true;try{await api('/account/admin/actions',{method:'POST',body:JSON.stringify({id:me.id,action,amount})});toast('Recarga aplicada');location.reload()}catch(err){toast(err.message)}finally{btn.disabled=false}}}
  $('#connect-gmail').onclick=async()=>{try{let r=await api('/account/admin/mail/connect',{method:'POST'});location.href=r.url}catch(e){toast(e.message)}};$('#refresh-providers').onclick=async()=>{try{providers=await api('/account/admin/providers');$('#provider-rows').innerHTML=providerRows()}catch(e){toast(e.message)}};
  document.querySelectorAll('.admin-endpoint').forEach(f=>f.onsubmit=async ev=>{ev.preventDefault();try{await api('/account/admin/endpoints',{method:'POST',body:JSON.stringify({path:f.dataset.path,cost:Number(f.elements.cost.value),enabled:f.elements.enabled.checked})});toast('Guardado')}catch(e){toast(e.message)}});
- await usersLoad();
+ try{await usersLoad()}catch(e){$('#admin-users').textContent='No se pudieron cargar las cuentas. '+e.message;toast('Error al cargar cuentas')}
 }
 const modelCache={items:null,promise:null};
 async function getModels(force=false){
