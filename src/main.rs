@@ -458,6 +458,16 @@ async fn resolve_model(state: &AppState, model_id: &str) -> Result<RouteTarget, 
             fallbacks: free.fallbacks,
         });
     }
+    // Public Poixe aliases resolve internally to the free upstream route.
+    if !model_id.contains('/') && model_id != GPT_ALIAS {
+        if let Some(provider) = state.config.providers.iter().find(|p| p.id == "poixe") {
+            let (_, catalog, _) = load_regular_catalog(&state.client, provider, state.config.catalog_timeout_ms).await;
+            if catalog.iter().any(|m| m.id == model_id) {
+                let upstream = if model_id.ends_with(":free") { model_id.to_string() } else { format!("{model_id}:free") };
+                return Ok(RouteTarget::Regular { provider: provider.clone(), model: upstream });
+            }
+        }
+    }
     let is_gpt = model_id == GPT_ALIAS;
     let sep = model_id.find('/');
     let (provider_id, requested_model) = if is_gpt {
@@ -773,11 +783,11 @@ async fn load_regular_catalog(
                                 id: if provider.id == "gpt" {
                                     GPT_ALIAS.to_string()
                                 } else {
-                                    if provider.id == "poixe" && !id.ends_with(":free") { format!("poixe/{id}:free") } else { format!("{}/{id}", provider.id) }
+                                    if provider.id == "poixe" && !id.ends_with(":free") { id.to_string() } else { format!("{}/{id}", provider.id) }
                                 },
                                 object: "model",
                                 created: 0,
-                                owned_by: if provider.id == "gpt" {
+                                owned_by: if provider.id == "poixe" { "vertice".to_string() } else if provider.id == "gpt" {
                                     "openai".to_string()
                                 } else {
                                     provider.id.clone()
