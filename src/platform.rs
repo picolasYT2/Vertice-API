@@ -127,6 +127,15 @@ async fn catalog(State(p):State<Arc<Platform>>)->Result<Json<Value>> {
 }
 
 // Public discovery only; all actual /v1 calls still pass through the API-key gate.
+// Session-authenticated diagnostics bypass the account credit reservation used by /v1.
+async fn model_test_access(p:Arc<Platform>,state:Arc<AppState>,h:HeaderMap,start:bool)->Result<Response>{
+ if start { csrf(&p,&h)?; }
+ let _uid=user(&p,&h).await?;
+ if start { return Ok(super::start_model_test(state,true).await); }
+ let run=state.model_test.lock().await;
+ Ok(Json(serde_json::to_value(run.as_ref()).unwrap_or(Value::Null)).into_response())
+}
+
 async fn public_models(State(state):State<Arc<AppState>>)->Response{
  let aliases=super::unified_catalog(&state).await;
  let models:Vec<_>=aliases.keys().map(|id|super::dashboard::ModelMeta{
@@ -855,7 +864,7 @@ async fn font_css()->Response{([(header::CONTENT_TYPE,"text/css; charset=utf-8")
 async fn css()->Response{([(header::CONTENT_TYPE,"text/css; charset=utf-8"),(header::CACHE_CONTROL,"public, max-age=3600")],include_str!("../public/v2/app.css")).into_response()}
 async fn js()->Response{([(header::CONTENT_TYPE,"text/javascript; charset=utf-8"),(header::CACHE_CONTROL,"public, max-age=3600")],include_str!("../public/v2/app.js")).into_response()}
 async fn private_admin_cache(req:Request,next:Next)->Response{
- let private=req.uri().path().starts_with("/account/admin");
+ let private=req.uri().path().starts_with("/account/admin") || req.uri().path()=="/models/test";
  let mut response=next.run(req).await;
  if private{response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));response.headers_mut().insert(header::VARY,HeaderValue::from_static("Cookie"));}
  response
@@ -865,11 +874,15 @@ pub fn router(p:Arc<Platform>)->Router<Arc<AppState>>{
  for e in endpoints().into_iter().filter(|e|!["/v1/models","/v1/chat/completions","/v1/audio/speech","/v1/audio/transcriptions"].contains(&e.path)){generic=if e.path.starts_with("/v1/quotum/"){if e.method=="GET"{generic.route(e.path,get(quotum))}else{generic.route(e.path,post(quotum))}}else if e.method=="GET"{generic.route(e.path,get(general))}else{generic.route(e.path,post(general))};}
  let api=Router::<Arc<AppState>>::new().route("/v1/models",get(super::models_endpoint)).route("/v1/chat/completions",post(super::chat_completions_endpoint)).merge(Router::new().route("/v1/audio/speech",post(media_public::speech)).route("/v1/audio/transcriptions",post(media_public::transcription).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024))).with_state::<Arc<AppState>>(p.clone())).merge(generic.with_state::<Arc<AppState>>(p.clone())).route_layer(middleware::from_fn_with_state(p.clone(),gate));
  let admin_platform=p.clone();
+ let test_get=p.clone();
+ let test_post=p.clone();
  let mut pages=Router::new();
  for route in ["/","/home","/docs","/apis","/models","/pricing","/status","/changelog","/terms","/privacy","/login","/register","/forgot-password","/reset-password","/verify-email","/dashboard","/playground","/dashboard/{*page}","/admin","/admin/{*page}"]{pages=pages.route(route,get(page));}
  pages=pages.route("/v2/font.css",get(font_css)).route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/opencode.json",get(opencode)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/password",post(change_password)).route("/account/admin/mail/status",get(mail_status)).route("/account/admin/mail/test",post(mail_test)).route("/account/admin/mail/connect",post(mail_connect)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/usage",get(usage)).route("/account/holiday",get(holiday)).route("/account/holiday/{day}",post(holiday_claim)).route("/account/owner/activate",post(activate_owner)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/cancel-subscription",post(cancel_subscription)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/insights",get(admin_insights)).route("/account/admin/actions",post(admin_action)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
  api.merge(pages.with_state::<Arc<AppState>>(p))
  .route("/account/admin/providers",get(move |State(state):State<Arc<AppState>>,h:HeaderMap|{let p=admin_platform.clone();async move{admin_providers(&p,&state,&h).await}}))
+ .route("/models/test",get(move |State(state):State<Arc<AppState>>,h:HeaderMap|{let p=test_get.clone();async move{model_test_access(p,state,h,false).await}})
+  .post(move |State(state):State<Arc<AppState>>,h:HeaderMap|{let p=test_post.clone();async move{model_test_access(p,state,h,true).await}}))
  .route("/catalog/models",get(public_models)).layer(middleware::from_fn(private_admin_cache))
 }
 #[cfg(test)]
