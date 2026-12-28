@@ -202,6 +202,7 @@ struct AppState {
     client: Client,
     config: Config,
     free_providers: Vec<Arc<FreeProvider>>,
+    unified: Mutex<(u64, std::collections::BTreeMap<String, Vec<String>>)>,
     metrics: Arc<DashboardMetrics>,
     work: Arc<WorkService>,
     assets: HashMap<String, Asset>,
@@ -234,7 +235,7 @@ fn read_int_env(name: &str, fallback: u64, maximum: u64) -> Result<u64, String> 
 
 fn read_config() -> Result<Config, String> {
     let mut providers = Vec::new();
-    for id in ["gpt", "gemini", "nvidia", "notrack", "ovh", "aihorde", "quotum", "poixe", "smartaipi"] {
+    for id in ["gpt", "gemini", "nvidia", "notrack", "ovh", "aihorde", "quotum", "poixe", "smartaipi", "coretoday"] {
         let prefix = id.to_ascii_uppercase().replace('-', "_");
         let key = if id == "nvidia" || id == "ovh" {
             std::env::var("OVH_AI_ENDPOINTS_ACCESS_TOKEN").ok()
@@ -244,7 +245,9 @@ fn read_config() -> Result<Config, String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-        let base = if id == "smartaipi" {
+        let base = if id == "coretoday" {
+            key.as_ref().map(|_| "https://api.core.today/llm/openai/v1".to_string())
+        } else if id == "smartaipi" {
             key.as_ref().map(|_| "https://api.smartaipi.com/v1".to_string())
         } else if id == "poixe" {
             key.as_ref().map(|_| "https://api.poixe.com/v1".to_string())
@@ -440,6 +443,7 @@ async fn read_json_body(headers: &HeaderMap, body: Bytes) -> Result<Value, ApiEr
 }
 
 enum RouteTarget {
+    Unified { name: String, routes: Vec<RouteTarget> },
     Regular {
         provider: Arc<RegularProvider>,
         model: String,
@@ -450,7 +454,79 @@ enum RouteTarget {
     },
 }
 
+// A public name identifies a model, while the original IDs remain private routes.
+fn canonical_model(id: &str) -> String {
+    let mut s = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase().replace('_', "-");
+    for suffix in [":free", "-free"] {
+        if s.ends_with(suffix) { s.truncate(s.len() - suffix.len()); break; }
+    }
+    if s == "gpt6" { return "gpt-6".to_string(); }
+    // Normalize common version spellings without removing variant names.
+    static VERSION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = VERSION.get_or_init(|| regex::Regex::new(
+        r"^(deepseek-v|gpt-|claude-(?:opus|sonnet|haiku)-|gemini-|glm-)([0-9]+)-([0-9]+)(-|$)"
+    ).unwrap());
+    s = re.replace(&s, "$1$2.$3$4").into_owned();
+    if s.starts_with("deepseek-v4.1-flash-") {
+        for date in ["1017", "1214"] {
+            let tag = format!("-{date}");
+            let base = format!("deepseek-v4.1-flash{tag}");
+            if s == base || s == format!("{base}-uncensored") {
+                s = s.replacen(&tag, "", 1);
+            }
+        }
+    }
+    s
+}
+
+pub(crate) async fn unified_catalog(state: &AppState) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut cache = state.unified.lock().await;
+    if cache.0 > now_ms() { return cache.1.clone(); }
+    let mut aliases = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mut add = |id: String| {
+        let name = canonical_model(&id);
+        if name.is_empty() { return; }
+        let routes = aliases.entry(name).or_default();
+        if !routes.contains(&id) { routes.push(id); }
+    };
+    let mut free = Vec::new();
+    for provider in &state.free_providers {
+        free.extend(verified_free_models(provider).await.into_iter().map(|m| m.id));
+    }
+    free.sort();
+    for id in free { add(id); }
+    let catalogs = futures_util::future::join_all(state.config.providers.iter().map(|p|
+        load_regular_catalog(&state.client, p, state.config.catalog_timeout_ms)
+    )).await;
+    for (_, models, _) in catalogs {
+        for m in models { add(m.id); }
+    }
+    if state.puter.lock().await.ready { add(PUTER_PUBLIC_ID.to_string()); }
+    *cache = (now_ms() + 15_000, aliases.clone());
+    aliases
+}
+
 async fn resolve_model(state: &AppState, model_id: &str) -> Result<RouteTarget, ApiError> {
+    let aliases = unified_catalog(state).await;
+    let name = canonical_model(model_id);
+    let Some(ids) = aliases.get(&name) else {
+        return resolve_model_legacy(state, model_id).await;
+    };
+    if model_id != name && !ids.iter().any(|id| id == model_id) {
+        return resolve_model_legacy(state, model_id).await;
+    }
+    let mut routes = Vec::new();
+    for id in ids {
+        if id == PUTER_PUBLIC_ID { continue; }
+        if let Ok(route) = resolve_model_legacy(state, id).await { routes.push(route); }
+    }
+    if routes.is_empty() {
+        return Err(ApiError::new(503, "model_unavailable", "El modelo no tiene una ruta disponible."));
+    }
+    Ok(RouteTarget::Unified { name, routes })
+}
+
+async fn resolve_model_legacy(state: &AppState, model_id: &str) -> Result<RouteTarget, ApiError> {
     if is_qwen_model(model_id) && !model_id.starts_with("quotum/") {
         return Err(ApiError::new(404, "model_not_found", "Ese modelo no está habilitado."));
     }
@@ -842,6 +918,10 @@ async fn load_regular_catalog(
                         if let Some(verified) = &verified_poixe {
                             if !verified.contains(id.trim_end_matches(":free")) { continue; }
                         }
+                        if provider.id == "coretoday" {
+                            let lower = id.to_ascii_lowercase();
+                            if ["realtime", "live-", "audio", "image", "embed", "transcrib", "whisper", "tts", "sora"].iter().any(|s| lower.contains(s)) { continue; }
+                        }
                         if id.is_empty() || (provider.id != "quotum" && is_qwen_model(id)) {
                             continue;
                         }
@@ -1042,6 +1122,46 @@ async fn prepare_stream(
     ))
 }
 
+// Rewrite complete SSE data lines so upstream model identifiers stay internal.
+fn public_sse(
+    stream: futures_util::stream::BoxStream<'static, Result<Bytes, std::io::Error>>,
+    name: String,
+) -> futures_util::stream::BoxStream<'static, Result<Bytes, std::io::Error>> {
+    Box::pin(futures_util::stream::unfold((stream, Vec::<u8>::new(), name, false),
+        |(mut stream, mut pending, name, mut ended)| async move {
+            loop {
+                if ended && pending.is_empty() { return None; }
+                let mut out = Vec::new();
+                while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = pending.drain(..=end).collect();
+                    if let Ok(text) = std::str::from_utf8(&line) {
+                        if let Some(data) = text.trim_end().strip_prefix("data:") {
+                            if let Ok(mut event) = serde_json::from_str::<Value>(data.trim()) {
+                                if event.get("model").is_some() { event["model"] = Value::String(name.clone()); }
+                                if let Some(obj) = event.as_object_mut() { obj.remove("provider"); }
+                                out.extend_from_slice(format!("data: {event}\n").as_bytes());
+                                continue;
+                            }
+                        }
+                    }
+                    out.extend_from_slice(&line);
+                }
+                if ended && !pending.is_empty() { out.append(&mut pending); }
+                if !out.is_empty() { return Some((Ok(Bytes::from(out)), (stream, pending, name, ended))); }
+                if pending.len() > 1_048_576 {
+                    ended = true;
+                    pending.clear();
+                    return Some((Err(std::io::Error::other("Evento SSE demasiado grande")), (stream, pending, name, ended)));
+                }
+                match stream.next().await {
+                    Some(Ok(chunk)) => pending.extend_from_slice(&chunk),
+                    Some(Err(e)) => { ended = true; pending.clear(); return Some((Err(e), (stream, pending, name, ended))); }
+                    None => ended = true,
+                }
+            }
+        }))
+}
+
 async fn call_chat_route(
     state: &AppState,
     route: RouteTarget,
@@ -1052,6 +1172,26 @@ async fn call_chat_route(
     let requested_model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
     match route {
+        RouteTarget::Unified { name, routes } => {
+            let mut last = ApiError::new(503, "model_unavailable", "El modelo no está disponible.");
+            for route in routes {
+                match Box::pin(call_chat_route(state, route, body, timeout)).await {
+                    Ok(ChatResult::Json(mut result)) => {
+                        result["model"] = Value::String(name.clone());
+                        if let Some(obj) = result.as_object_mut() { obj.remove("provider"); }
+                        return Ok(ChatResult::Json(result));
+                    }
+                    Ok(ChatResult::Stream(stream)) => return Ok(ChatResult::Stream(public_sse(stream, name))),
+                    Err(err) => {
+                        let retry = err.status == 429 || err.status >= 500 || err.status == 404;
+                        last = err;
+                        if !retry { break; }
+                    }
+                }
+            }
+            last.message = "No se pudo completar la solicitud para este modelo.".to_string();
+            Err(last)
+        }
         RouteTarget::Regular { provider, model } => {
             let mut req_body = body.clone();
             req_body["model"] = Value::String(model);
@@ -1271,55 +1411,10 @@ async fn static_asset(State(state): State<Arc<AppState>>, req: Request<Body>) ->
 }
 
 async fn models_endpoint(State(state): State<Arc<AppState>>) -> Response {
-    let mut handles = Vec::new();
-    for p in &state.config.providers {
-        let client = state.client.clone();
-        let p = Arc::clone(p);
-        let timeout = state.config.catalog_timeout_ms;
-        handles.push(tokio::spawn(async move { load_regular_catalog(&client, &p, timeout).await }));
-    }
-    let mut catalogs = Vec::new();
-    for h in handles {
-        if let Ok(c) = h.await {
-            catalogs.push(c);
-        }
-    }
-
-    let mut free_models = Vec::new();
-    for fp in &state.free_providers {
-        free_models.extend(verified_free_models(fp).await);
-    }
-
-    if free_models.is_empty() && catalogs.iter().all(|(st, _, _)| st == "disabled" || st == "unavailable") {
-        return ApiError::new(
-            503,
-            "catalog_unavailable",
-            "Ningún catálogo está disponible. Revisá /v1/providers.",
-        )
-        .into_response();
-    }
-
-    let mut map: HashMap<String, ModelMeta> = HashMap::new();
-    for (_, models, _) in catalogs {
-        for m in models {
-            map.insert(m.id.clone(), m);
-        }
-    }
-    for m in free_models {
-        map.insert(m.id.clone(), m);
-    }
-    if state.puter.lock().await.ready {
-        map.insert(
-            PUTER_PUBLIC_ID.to_string(),
-            ModelMeta {
-                id: PUTER_PUBLIC_ID.to_string(),
-                object: "model",
-                created: 0,
-                owned_by: "puter".to_string(),
-            },
-        );
-    }
-    let data: Vec<ModelMeta> = map.into_values().collect();
+    let aliases = unified_catalog(&state).await;
+    let data: Vec<ModelMeta> = aliases.keys().map(|id| ModelMeta {
+        id: id.clone(), object: "model", created: 0, owned_by: "vertice".to_string(),
+    }).collect();
     json_ok(serde_json::json!({ "object": "list", "data": data }))
 }
 
@@ -1460,6 +1555,12 @@ async fn chat_completions_endpoint(
     if model_id == PUTER_PUBLIC_ID {
         return puter_public_chat(&state, body).await;
     }
+    if canonical_model(model_id) == model_id {
+        let aliases = unified_catalog(&state).await;
+        if aliases.get(model_id).is_some_and(|ids| ids.len() == 1 && ids[0] == PUTER_PUBLIC_ID) {
+            return puter_public_chat(&state, body).await;
+        }
+    }
 
     let route = match resolve_model(&state, model_id).await {
         Ok(r) => r,
@@ -1471,7 +1572,7 @@ async fn chat_completions_endpoint(
             arr.iter().any(|part| part.get("type").and_then(|t| t.as_str()) == Some("image_url"))
         })
     });
-    if image_input && model_id != "openai/gpt-6-luna" {
+    if image_input && canonical_model(model_id) != "gpt-6-luna" {
         let is_gemini = matches!(&route, RouteTarget::Regular { provider, .. } if provider.id == "gemini");
         return ApiError::new(
             400,
@@ -2232,6 +2333,7 @@ async fn puter_chat_endpoint(State(state): State<Arc<AppState>>, headers: Header
 }
 
 async fn puter_public_chat(state: &AppState, body: Value) -> Response {
+    let public_model = canonical_model(body.get("model").and_then(Value::as_str).unwrap_or(PUTER_PUBLIC_ID));
     let msgs = body.get("messages").and_then(|v| v.as_array()).unwrap();
     if msgs.iter().any(|m| {
         let r = m.get("role").and_then(|v| v.as_str());
@@ -2283,12 +2385,12 @@ async fn puter_public_chat(state: &AppState, body: Value) -> Response {
             let created = now_ms() / 1000;
             if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
                 let c1 = serde_json::json!({
-                    "id": id, "created": created, "model": PUTER_PUBLIC_ID,
+                    "id": id, "created": created, "model": public_model,
                     "object": "chat.completion.chunk",
                     "choices": [{ "index": 0, "delta": { "role": "assistant", "content": content }, "finish_reason": null }]
                 });
                 let c2 = serde_json::json!({
-                    "id": id, "created": created, "model": PUTER_PUBLIC_ID,
+                    "id": id, "created": created, "model": public_model,
                     "object": "chat.completion.chunk",
                     "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
                 });
@@ -2299,7 +2401,7 @@ async fn puter_public_chat(state: &AppState, body: Value) -> Response {
                 r
             } else {
                 json_ok(serde_json::json!({
-                    "id": id, "created": created, "model": PUTER_PUBLIC_ID,
+                    "id": id, "created": created, "model": public_model,
                     "object": "chat.completion",
                     "choices": [{ "index": 0, "message": { "role": "assistant", "content": content }, "finish_reason": "stop" }]
                 }))
@@ -2543,6 +2645,7 @@ async fn main() {
         client,
         config,
         free_providers,
+        unified: Mutex::new((0, std::collections::BTreeMap::new())),
         metrics,
         work,
         assets,
@@ -2944,4 +3047,18 @@ async fn main() {
         })
         .await
         .expect("Error en servidor Axum");
+}
+
+#[cfg(test)]
+mod unified_model_tests {
+    use super::canonical_model;
+    #[test]
+    fn merges_routes_and_keeps_variants() {
+        assert_eq!(canonical_model("inferaft/deepseek-v4.1-flash"), "deepseek-v4.1-flash");
+        assert_eq!(canonical_model("deepseek/deepseek-v4.1-flash-1017:free"), "deepseek-v4.1-flash");
+        assert_eq!(canonical_model("ryna/deepseek-v4.1-flash-1214-uncensored"), "deepseek-v4.1-flash-uncensored");
+        assert_ne!(canonical_model("deepseek-v4.1-pro"), canonical_model("deepseek-v4.1-flash"));
+        assert_ne!(canonical_model("deepseek-v4.1-flash"), canonical_model("deepseek-v4.1-flash-uncensored"));
+        assert_eq!(canonical_model("ryna/deepseek-v4-1-flash"), "deepseek-v4.1-flash");
+    }
 }
