@@ -1868,34 +1868,39 @@ async fn dashboard_model_test_post(State(state): State<Arc<AppState>>, headers: 
     if !admin_authenticated(&state, &headers).await {
         return ApiError::new(401, "admin_required", "Ingresá como administrador.").into_response();
     }
-    {
-        let mt = state.model_test.lock().await;
-        if let Some(run) = mt.as_ref() {
-            if run.finished_at.is_none() {
-                return json_status(StatusCode::ACCEPTED, serde_json::to_value(run).unwrap_or(Value::Null));
-            }
-            let elapsed = now_ms().saturating_sub(run.started_at);
-            if elapsed < MODEL_TEST_COOLDOWN_MS {
-                let wait_min = ((MODEL_TEST_COOLDOWN_MS - elapsed) + 59_999) / 60_000;
-                return ApiError::new(
-                    429,
-                    "test_cooldown",
-                    format!("Esperá {wait_min} min antes de volver a probar todos los modelos."),
-                )
-                .into_response();
-            }
-        }
-    }
+    start_model_test(state, false).await
+}
 
-    let (models, _, _, _) = dashboard_catalog(&state).await;
+// Tests run server-side without reserving or deducting Vértice account credits.
+// The upstream inference calls may still be billed to the service operator.
+pub(crate) async fn start_model_test(state: Arc<AppState>, public: bool) -> Response {
+    let models: Vec<String> = unified_catalog(&state).await.into_keys().collect();
     let total = models.len();
+    if total == 0 {
+        return ApiError::new(503, "catalog_unavailable", "No hay modelos disponibles para probar.").into_response();
+    }
     let run = ModelTestRun {
         started_at: now_ms(),
         finished_at: None,
         total,
         results: Vec::new(),
     };
-    *state.model_test.lock().await = Some(run.clone());
+    {
+        let mut mt = state.model_test.lock().await;
+        if let Some(previous) = mt.as_ref() {
+            if previous.finished_at.is_none() {
+                return json_status(StatusCode::ACCEPTED, serde_json::to_value(previous).unwrap_or(Value::Null));
+            }
+            let cooldown = if public { 3_600_000 } else { MODEL_TEST_COOLDOWN_MS };
+            if now_ms().saturating_sub(previous.started_at) < cooldown {
+                if public {
+                    return json_ok(serde_json::to_value(previous).unwrap_or(Value::Null));
+                }
+                return ApiError::new(429, "test_cooldown", "Esperá antes de volver a probar todos los modelos.").into_response();
+            }
+        }
+        *mt = Some(run.clone());
+    }
 
     let state_bg = Arc::clone(&state);
     tokio::spawn(async move {
@@ -1913,7 +1918,7 @@ async fn dashboard_model_test_post(State(state): State<Arc<AppState>>, headers: 
                         if *g >= models.len() {
                             break;
                         }
-                        let m = models[*g].id.clone();
+                        let m = models[*g].clone();
                         *g += 1;
                         m
                     };
@@ -1930,6 +1935,10 @@ async fn dashboard_model_test_post(State(state): State<Arc<AppState>>, headers: 
                                 body.as_object_mut().unwrap().remove("max_tokens");
                                 body["max_completion_tokens"] = Value::from(512);
                             }
+                            let route = match route {
+                                RouteTarget::Unified { mut routes, .. } if !routes.is_empty() => routes.remove(0),
+                                other => other,
+                            };
                             match call_chat_route(&st, route, &body, Duration::from_secs(32)).await {
                                 Ok(ChatResult::Json(data)) => {
                                     let reply = data
