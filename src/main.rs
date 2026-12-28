@@ -460,6 +460,7 @@ fn canonical_model(id: &str) -> String {
     for suffix in [":free", "-free"] {
         if s.ends_with(suffix) { s.truncate(s.len() - suffix.len()); break; }
     }
+    if let Some(rest) = s.strip_prefix("officina-") { s = rest.to_string(); }
     if s == "gpt6" { return "gpt-6".to_string(); }
     // Normalize common version spellings without removing variant names.
     static VERSION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -467,6 +468,11 @@ fn canonical_model(id: &str) -> String {
         r"^(deepseek-v|gpt-|claude-(?:opus|sonnet|haiku)-|gemini-|glm-)([0-9]+)-([0-9]+)(-|$)"
     ).unwrap());
     s = re.replace(&s, "$1$2.$3$4").into_owned();
+    static SNAPSHOT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let date = SNAPSHOT.get_or_init(|| regex::Regex::new(r"-(?:20[0-9]{2}-[0-9]{2}-[0-9]{2}|20[0-9]{6})$").unwrap());
+    s = date.replace(&s, "").into_owned();
+    if s == "deepseek-v4.1-flash-latest" { s = "deepseek-v4.1-flash".to_string(); }
+    if s == "deepseek-v4.1-flash-latest-uncensored" { s = "deepseek-v4.1-flash-uncensored".to_string(); }
     if s.starts_with("deepseek-v4.1-flash-") {
         for date in ["1017", "1214"] {
             let tag = format!("-{date}");
@@ -3057,6 +3063,9 @@ mod unified_model_tests {
         assert_eq!(canonical_model("inferaft/deepseek-v4.1-flash"), "deepseek-v4.1-flash");
         assert_eq!(canonical_model("deepseek/deepseek-v4.1-flash-1017:free"), "deepseek-v4.1-flash");
         assert_eq!(canonical_model("ryna/deepseek-v4.1-flash-1214-uncensored"), "deepseek-v4.1-flash-uncensored");
+        assert_eq!(canonical_model("officina-deepseek-v4-1-flash-1214-uncensored"), "deepseek-v4.1-flash-uncensored");
+        assert_eq!(canonical_model("deepseek-v4.1-flash-latest"), "deepseek-v4.1-flash");
+        assert_eq!(canonical_model("gpt-4o-mini-2024-07-18"), "gpt-4o-mini");
         assert_ne!(canonical_model("deepseek-v4.1-pro"), canonical_model("deepseek-v4.1-flash"));
         assert_ne!(canonical_model("deepseek-v4.1-flash"), canonical_model("deepseek-v4.1-flash-uncensored"));
         assert_eq!(canonical_model("ryna/deepseek-v4-1-flash"), "deepseek-v4.1-flash");
