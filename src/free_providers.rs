@@ -63,6 +63,7 @@ const RYNA_MODELS: &[&str] = &[
 ];
 
 const SOURCES: &[(&str, &str, &str)] = &[
+    ("zen", "https://opencode.ai/inference/openai/v1/", "ZEN_API_KEY"),
     ("meganova", "https://api.meganova.ai/v1/", "MEGANOVA_API_KEY"),
     ("beizhi", "https://beizhi.dedyn.io/v1/", "BEIZHI_API_KEY"),
     ("origincoder", "https://origincoder.com/v1/", "ORIGINCODER_API_KEY"),
@@ -124,6 +125,18 @@ fn is_free(source: &str, entry: &Value) -> bool {
     let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
         return false;
     };
+    if source == "zen" {
+        let zero = |path: &str| entry.pointer(path).and_then(Value::as_f64) == Some(0.0);
+        let optional_zero = |path: &str| entry.pointer(path).is_none_or(|v| v.as_f64() == Some(0.0));
+        return valid_model_id(id, 180)
+            && entry.get("type").and_then(Value::as_str) == Some("chat")
+            && zero("/cost/text/input/price")
+            && zero("/cost/text/output/price")
+            && optional_zero("/cost/text/input/cache/read")
+            && optional_zero("/cost/text/input/cache/write")
+            && entry.pointer("/modalities/output").and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("text")));
+    }
     if source == "inferaft" {
         return id == "deepseek-v4.1-flash";
     }
@@ -481,7 +494,9 @@ fn reply_is_valid(reply: &str) -> bool {
 }
 
 pub fn public_id(provider_id: &str, model: &str) -> String {
-    if matches!(provider_id, "inferaft" | "apinex" | "uncensoredlabs" | "pollinations") {
+    if provider_id == "zen" {
+        model.to_string()
+    } else if matches!(provider_id, "inferaft" | "apinex" | "uncensoredlabs" | "pollinations") {
         format!("{provider_id}/{}", clean_id(model))
     } else if provider_id == "dahl" || provider_id == "freeai" {
         format!("{provider_id}/{model}")
@@ -533,9 +548,13 @@ pub async fn free_catalog(client: &Client, provider: &FreeProvider) -> Result<Ha
             return Ok(models);
         }
 
-        let models_url = provider.url.join("models").map_err(|_| "catalog_unavailable".to_string())?;
+        let models_url = if provider.id == "zen" {
+            Url::parse("https://opencode.ai/inference/v1/models")
+        } else {
+            provider.url.join("models")
+        }.map_err(|_| "catalog_unavailable".to_string())?;
         let mut req = client.get(models_url).timeout(Duration::from_secs(15));
-        if !provider.key.is_empty() {
+        if !provider.key.is_empty() && provider.id != "zen" {
             req = req.bearer_auth(&provider.key);
         }
         let resp = req.send().await.map_err(|_| "catalog_unavailable".to_string())?;
@@ -785,7 +804,8 @@ pub async fn verify_free_provider(client: &Client, provider: Arc<FreeProvider>) 
                     return false;
                 }
                 let permanent = ["http_401", "http_402", "http_403", "consent_required"];
-                if permanent.contains(&result.plain.as_str()) || permanent.contains(&result.stream.as_str()) {
+                if (provider.id == "zen" && (result.plain == "http_429" || result.stream == "http_429"))
+                    || permanent.contains(&result.plain.as_str()) || permanent.contains(&result.stream.as_str()) {
                     return now.saturating_sub(result.checked_at) >= 60 * 60_000;
                 }
                 true
@@ -1032,7 +1052,7 @@ pub async fn verified_free_models(provider: &FreeProvider) -> Vec<ModelMeta> {
             id: public_id(&provider.id, m),
             object: "model",
             created: 0,
-            owned_by: provider.id.clone(),
+            owned_by: if provider.id == "zen" { "vertice".to_string() } else { provider.id.clone() },
         })
         .collect()
 }
@@ -1066,5 +1086,23 @@ mod silvrai_tests {
         assert!(!is_free("silvrai", &json!({"id":"paid","kind":"chat","pricing":{"input_per_million_usd":0.1,"output_per_million_usd":0.0}})));
         assert!(!is_free("silvrai", &json!({"id":"live","kind":"chat","pricing":{"input_per_million_usd":0.0,"output_per_million_usd":0.0,"input_audio_per_million_usd":1.0}})));
         assert!(!is_free("silvrai", &json!({"id":"unpriced","kind":"chat"})));
+    }
+}
+
+#[cfg(test)]
+mod zen_tests {
+    use super::{is_free, public_id};
+    use serde_json::json;
+    #[test]
+    fn only_zero_cost_text_chat_is_eligible() {
+        let mut m = json!({"id":"example-free","type":"chat","modalities":{"output":["text"]},
+            "cost":{"text":{"input":{"price":0,"cache":{"read":0}},"output":{"price":0}}}});
+        assert!(is_free("zen", &m));
+        m["cost"]["text"]["output"]["price"] = json!(1);
+        assert!(!is_free("zen", &m));
+        m["cost"]["text"]["output"]["price"] = json!(0);
+        m["type"] = json!("decision");
+        assert!(!is_free("zen", &m));
+        assert_eq!(public_id("zen", "example-free"), "example-free");
     }
 }
