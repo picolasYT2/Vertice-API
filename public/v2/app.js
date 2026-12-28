@@ -170,12 +170,42 @@ function familyInfo(m){let str=(String(m.id||'')+' '+String(m.provider||'')).toL
 const modelFamily=m=>familyInfo(m)[0];
 function monogram(name){const text=String(name||'?').trim();const letter=(text.match(/[A-Za-zÀ-ÿ0-9]/)||['?'])[0].toUpperCase();let h=0;for(const c of text)h=(h*31+c.charCodeAt(0))>>>0;const hue=h%360;return '<span class="model-monogram" aria-hidden="true" style="background:hsl('+hue+' 55% 42%)">'+esc(letter)+'</span>'}
 function modelLogo(m){let [family,id]=familyInfo(m);let src=id&&brandMarks[id];let providerSrc=providerMarks[String(m.provider||'').toLowerCase()];return '<span class="model-logo '+(id&&['openai','grok','nousresearch','ai21','inflection','inception','reka','openrouter'].includes(id)?'brand-mono':'')+'" title="'+esc(family)+'">'+(src?'<img class="brand-image" src="data:image/svg+xml,'+encodeURIComponent(src)+'" alt="'+esc(family)+'" width="22" height="22" loading="lazy" decoding="async">':providerSrc?'<img class="brand-image" src="'+providerSrc+'" alt="'+esc(family)+'" width="22" height="22" loading="lazy">':monogram(family))+'</span>'}
+async function runModelDiagnostics(){
+ const button=$('#test-all-models'),panel=$('#model-test-panel');
+ if(!button||!panel||button.disabled)return;
+ button.disabled=true;panel.hidden=false;
+ const render=run=>{
+  const results=Array.isArray(run?.results)?run.results:[],total=Number(run?.total)||0;
+  const active=results.filter(r=>r.status==='active').length;
+  const statusLabel=s=>s==='active'?t('Activo','Active'):s==='limited'?t('Limitado','Limited'):t('Falló','Failed');
+  panel.innerHTML='<h2>'+esc(run?.finishedAt?t('Prueba finalizada','Test finished'):t('Probando modelos','Testing models'))+'</h2>'+
+   '<p>'+fmt(results.length)+' / '+fmt(total)+' · '+fmt(active)+' '+t('activos','active')+'</p>'+
+   '<progress max="'+Math.max(total,1)+'" value="'+results.length+'"></progress>'+
+   '<p class="muted">'+t('Resultados compartidos. Se puede repetir una vez por hora.','Shared results. Tests can be repeated once per hour.')+'</p>'+
+   '<div class="model-test-results">'+results.map(r=>'<div><span>'+esc(r.id)+'</span><strong class="'+(r.status==='active'?'test-ok':'test-failed')+'">'+esc(statusLabel(r.status))+'</strong></div>').join('')+'</div>';
+ };
+ try{
+  panel.innerHTML='<p>'+t('Iniciando prueba…','Starting test…')+'</p>';
+  let run=await api('/models/test',{method:'POST'});
+  if(!panel.isConnected)return;
+  render(run);
+  while(run&&!run.finishedAt&&panel.isConnected){
+   await new Promise(resolve=>setTimeout(resolve,3000));
+   if(!panel.isConnected)return;
+   run=await api('/models/test');
+   if(run)render(run);
+  }
+ }catch(e){
+  if(panel.isConnected)panel.innerHTML='<p>'+esc(e.message)+'</p><a class="btn" href="/login">'+t('Iniciar sesión','Sign in')+'</a>';
+ }finally{if(button.isConnected)button.disabled=false}
+}
 function modelPage(){
- const body=`<div class="page-heading"><div><h1>${t('Modelos de IA','AI models')}</h1><p class="muted">${t('Descubrí los modelos disponibles y probalos directamente.','Discover available models and test them directly.')}</p></div><button id="refresh-models" class="btn">${icon('Activity')} ${t('Actualizar','Refresh')}</button></div><div class="model-summary"><div class="stat-tile"><span class="tile-icon violet">${icon('Sparkles')}</span><small>${t('Modelos disponibles','Available models')}</small><strong id="model-total">—</strong></div><div class="stat-tile"><span class="tile-icon green-tile">${icon('CircleCheck')}</span><small>${t('Con verificación o éxito reciente','Verified or recently successful')}</small><strong id="model-verified">—</strong></div></div><div class="card models-panel"><div class="filter-bar"><label class="search-field">${icon('Search')}<input id="model-search" type="search" placeholder="${t('Buscar GPT, Claude, DeepSeek…','Search GPT, Claude, DeepSeek…')}"></label><select id="model-family" aria-label="${t('Familia','Family')}"><option value="">${t('Todas las familias','All families')}</option></select><label class="toggle-label"><input type="checkbox" id="model-verified-only" checked><span></span>${t('Solo verificados','Verified only')}</label></div><div id="model-list" class="model-list" aria-live="polite"><div class="empty-state">${icon('Sparkles')}<p>${t('Cargando modelos…','Loading models…')}</p></div></div><p class="model-footnote muted">${t('La disponibilidad puede cambiar. Los modelos sin una prueba reciente se muestran al desactivar el filtro.','Availability may change. Models without recent verification appear when the filter is off.')}</p></div>`;
+ const body=`<div class="page-heading"><div><h1>${t('Modelos de IA','AI models')}</h1><p class="muted">${t('Descubrí los modelos disponibles y probalos directamente.','Discover available models and test them directly.')}</p></div><div class="actions"><button id="test-all-models" class="btn primary">${icon('Activity')} ${t('Probar todos los modelos','Test all models')}</button><button id="refresh-models" class="btn">${icon('Activity')} ${t('Actualizar','Refresh')}</button></div></div><p class="model-test-note muted">${t('La prueba no consume tus créditos de Vértice. Las consultas de diagnóstico pueden generar costos para el servicio.','Testing does not use your Vértice credits. Diagnostic requests may incur costs for the service.')}</p><section id="model-test-panel" class="card model-test-panel" hidden aria-live="polite"></section><div class="model-summary"><div class="stat-tile"><span class="tile-icon violet">${icon('Sparkles')}</span><small>${t('Modelos disponibles','Available models')}</small><strong id="model-total">—</strong></div><div class="stat-tile"><span class="tile-icon green-tile">${icon('CircleCheck')}</span><small>${t('Con verificación o éxito reciente','Verified or recently successful')}</small><strong id="model-verified">—</strong></div></div><div class="card models-panel"><div class="filter-bar"><label class="search-field">${icon('Search')}<input id="model-search" type="search" placeholder="${t('Buscar GPT, Claude, DeepSeek…','Search GPT, Claude, DeepSeek…')}"></label><select id="model-family" aria-label="${t('Familia','Family')}"><option value="">${t('Todas las familias','All families')}</option></select><label class="toggle-label"><input type="checkbox" id="model-verified-only" checked><span></span>${t('Solo verificados','Verified only')}</label></div><div id="model-list" class="model-list" aria-live="polite"><div class="empty-state">${icon('Sparkles')}<p>${t('Cargando modelos…','Loading models…')}</p></div></div><p class="model-footnote muted">${t('La disponibilidad puede cambiar. Los modelos sin una prueba reciente se muestran al desactivar el filtro.','Availability may change. Models without recent verification appear when the filter is off.')}</p></div>`;
  if(loc.startsWith('/dashboard'))dashboard(body);else app.innerHTML=`<div class="wrap section stack page-public">${body}${footer()}</div>`;
  let rows=[];const draw=()=>{let q=$('#model-search').value.toLowerCase(),f=$('#model-family').value,only=$('#model-verified-only').checked;let filtered=rows.filter(m=>(!only||verifiedModel(m))&&(!f||modelFamily(m)===f)&&(m.id+' '+modelFamily(m)).toLowerCase().includes(q));
  $('#model-list').innerHTML=modelTable(filtered)};
  const load=async(force=false)=>{let b=$('#refresh-models');b.disabled=true;b.classList.add('loading');try{rows=await getModels(force);$('#model-total').textContent=fmt(rows.length);$('#model-verified').textContent=fmt(rows.filter(verifiedModel).length);let old=$('#model-family').value;$('#model-family').innerHTML='<option value="">'+t('Todas las familias','All families')+'</option>'+[...new Set(rows.map(modelFamily))].sort().map(f=>`<option>${esc(f)}</option>`).join('');$('#model-family').value=old;draw()}catch(e){$('#model-list').innerHTML=`<div class="empty-state">${icon('Activity')}<p>${esc(e.message)}</p></div>`}finally{b.disabled=false;b.classList.remove('loading')}};
+ $('#test-all-models').onclick=()=>runModelDiagnostics();
  $('#model-search').oninput=draw;$('#model-family').onchange=draw;$('#model-verified-only').onchange=draw;$('#refresh-models').onclick=()=>load(true);load();
 }
 function statTile(name,value,ico,color,sub=''){return `<div class="stat-tile"><span class="tile-icon ${color}">${icon(ico)}</span><small>${name}</small><strong>${value}</strong><span class="tile-caption">${sub}</span></div>`}
