@@ -235,7 +235,7 @@ fn read_int_env(name: &str, fallback: u64, maximum: u64) -> Result<u64, String> 
 
 fn read_config() -> Result<Config, String> {
     let mut providers = Vec::new();
-    for id in ["gpt", "gemini", "nvidia", "notrack", "ovh", "aihorde", "quotum", "poixe", "smartaipi", "coretoday"] {
+    for id in ["gpt", "gemini", "nvidia", "notrack", "ovh", "aihorde", "quotum", "poixe", "smartaipi", "coretoday", "ireze"] {
         let prefix = id.to_ascii_uppercase().replace('-', "_");
         let key = if id == "nvidia" || id == "ovh" {
             std::env::var("OVH_AI_ENDPOINTS_ACCESS_TOKEN").ok()
@@ -245,7 +245,9 @@ fn read_config() -> Result<Config, String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-        let base = if id == "coretoday" {
+        let base = if id == "ireze" {
+            key.as_ref().map(|_| "https://ireze.site/v1".to_string())
+        } else if id == "coretoday" {
             key.as_ref().map(|_| "https://api.core.today/llm/openai/v1".to_string())
         } else if id == "smartaipi" {
             key.as_ref().map(|_| "https://api.smartaipi.com/v1".to_string())
