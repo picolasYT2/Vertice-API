@@ -128,30 +128,17 @@ async fn catalog(State(p):State<Arc<Platform>>)->Result<Json<Value>> {
 
 // Public discovery only; all actual /v1 calls still pass through the API-key gate.
 async fn public_models(State(state):State<Arc<AppState>>)->Response{
- let mut tasks=Vec::new();
- for p in &state.config.providers {
-  let p=p.clone();let client=state.client.clone();let timeout=state.config.catalog_timeout_ms;
-  tasks.push(tokio::spawn(async move{super::load_regular_catalog(&client,&p,timeout).await}));
- }
- let mut models=HashMap::new();
- let mut verified=std::collections::HashSet::new();
- for fp in &state.free_providers{for m in super::verified_free_models(fp).await{
-  verified.insert(m.id.clone());models.insert(m.id.clone(),m);
- }}
- for task in tasks{if let Ok((status,items,_))=task.await{if status=="ok"{for m in items{models.entry(m.id.clone()).or_insert(m);}}}}
- if state.puter.lock().await.ready{
-  let id=super::PUTER_PUBLIC_ID.to_string();
-  models.entry(id.clone()).or_insert(super::dashboard::ModelMeta{id,object:"model",created:0,owned_by:"puter".to_string()});
- }
- let models:Vec<_>=models.into_values().collect();
- let snapshot=state.metrics.snapshot(&models,&verified,false,&std::collections::HashSet::new());
+ let aliases=super::unified_catalog(&state).await;
+ let models:Vec<_>=aliases.keys().map(|id|super::dashboard::ModelMeta{
+  id:id.clone(),object:"model",created:0,owned_by:"vertice".to_string()
+ }).collect();
+ let snapshot=state.metrics.snapshot(&models,&std::collections::HashSet::new(),false,&std::collections::HashSet::new());
  let observed=snapshot["models"].as_array();
- let mut data:Vec<_>=models.iter().map(|m|{
+ let data:Vec<_>=models.iter().map(|m|{
   let row=observed.and_then(|a|a.iter().find(|x|x["id"].as_str()==Some(m.id.as_str())));
   let status=row.and_then(|x|x["state"].as_str()).unwrap_or("no_data");
-  json!({"id":m.id,"provider":m.owned_by,"status":status,"latency_ms":row.and_then(|x|x["latency_ms"].as_u64())})
+  json!({"id":m.id,"provider":"vertice","status":status,"latency_ms":row.and_then(|x|x["latency_ms"].as_u64())})
  }).filter(|m|m["status"]!="degraded"&&m["status"]!="offline").collect();
- data.sort_by(|a,b|a["id"].as_str().cmp(&b["id"].as_str()));
  let verified_count=data.iter().filter(|m|m["status"]=="ok"||m["status"]=="verified").count();
  let mut response=Json(json!({"data":data,"verified_count":verified_count})).into_response();
  response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("public, max-age=20"));response
