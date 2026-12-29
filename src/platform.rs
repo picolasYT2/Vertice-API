@@ -143,14 +143,24 @@ async fn public_models(State(state):State<Arc<AppState>>)->Response{
  }).collect();
  let snapshot=state.metrics.snapshot(&models,&std::collections::HashSet::new(),false,&std::collections::HashSet::new());
  let observed=snapshot["models"].as_array();
+ let recent_tests:std::collections::HashMap<String,(String,u64)>={
+  let guard=state.model_test.lock().await;
+  guard.as_ref().filter(|r|super::now_ms().saturating_sub(r.started_at)<86_400_000)
+   .map(|r|r.results.iter().map(|v|(v.id.clone(),(v.status.clone(),v.ms))).collect()).unwrap_or_default()
+ };
  let data:Vec<_>=models.iter().map(|m|{
   let row=observed.and_then(|a|a.iter().find(|x|x["id"].as_str()==Some(m.id.as_str())));
-  let status=row.and_then(|x|x["state"].as_str()).unwrap_or("no_data");
-  json!({"id":m.id,"provider":"vertice","status":status,"latency_ms":row.and_then(|x|x["latency_ms"].as_u64())})
- }).filter(|m|m["status"]!="degraded"&&m["status"]!="offline").collect();
+  let test=recent_tests.get(&m.id);
+  let status=match test.map(|v|v.0.as_str()) {
+   Some("active")=>"verified",Some("limited")=>"limited",Some("failed")=>"failed",
+   _=>row.and_then(|x|x["state"].as_str()).unwrap_or("no_data"),
+  };
+  let latency=test.map(|v|v.1).or_else(||row.and_then(|x|x["latency_ms"].as_u64()));
+  json!({"id":m.id,"provider":"vertice","status":status,"latency_ms":latency})
+ }).collect();
  let verified_count=data.iter().filter(|m|m["status"]=="ok"||m["status"]=="verified").count();
  let mut response=Json(json!({"data":data,"verified_count":verified_count})).into_response();
- response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("public, max-age=20"));response
+ response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-cache"));response
 }
 async fn usage(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
  let uid=user(&p,&h).await?;
