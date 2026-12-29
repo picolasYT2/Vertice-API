@@ -103,3 +103,26 @@ obtené su autorización antes de enviar información sensible. Los límites,
 disponibilidad y condiciones dependen de terceros. Revisá sus condiciones de uso
 antes de ofrecer el servicio comercialmente. Los errores de cuota se devuelven como
 HTTP 429 y los fallos del proveedor como 502.
+
+## Orquesta de agentes
+
+`POST /v1/orchestrate` (categoría `ai`, 6 créditos por ejecución, editable desde
+Administración) reparte una tarea entre 2 y 4 modelos y junta las respuestas.
+
+| Campo | Uso |
+|---|---|
+| `task` | Tarea, hasta 20.000 caracteres. Obligatorio. |
+| `mode` | `split` (cada agente hace una parte, por defecto) o `compare` (todos resuelven todo). |
+| `agents` | Cantidad si no se envía `models`: 2 a 4, por defecto 3. |
+| `models` | Un modelo por agente. `""` elige uno automáticamente. |
+| `coordinator` | Modelo que divide y junta. Por defecto, el del primer agente. |
+| `stream` | `true` envía el progreso por SSE. |
+
+Respuesta: `answer`, `merged_by` y `agents` (modelo, parte, estado, respuesta y
+tiempo). Con `stream`, los eventos son `start`, `plan`, `agent.done`,
+`agent.failed`, `merge` y `answer`; el último tiene forma de fragmento de chat y
+sigue `[DONE]`.
+
+Si un agente falla, el coordinador completa su parte. Si el coordinador falla, lo
+reemplaza otro agente o se entregan las partes seguidas. Si fallan todos, los
+créditos se devuelven. Corren hasta 3 orquestas a la vez.

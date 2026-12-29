@@ -2,6 +2,8 @@
 mod tools_public;
 #[path = "media_public.rs"]
 mod media_public;
+#[path = "orchestra.rs"]
+mod orchestra;
 use super::{ApiError, AppState};
 use axum::{body::Body, extract::{State, Path, Query, Request}, http::{header, HeaderMap, HeaderValue, StatusCode}, middleware::{self, Next}, response::{IntoResponse, Redirect, Response}, routing::{get, post, delete}, Json, Router};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier, password_hash::{PasswordHash, SaltString, rand_core::OsRng}};
@@ -75,6 +77,7 @@ fn build_endpoints()->Vec<Endpoint> {
  v.push(Endpoint{method:"POST",path,category:"ai",cost:10,title,example:json!({"model":"","input":""}),provider:Some("QUOTUM_API_KEY")});}
  add!("GET","/v1/models","ai",0,"Models",json!({}),None);
  add!("POST","/v1/chat/completions","ai",1,"Chat completions",json!({"model":"","messages":[{"role":"user","content":"Hola"}],"stream":false}),None);
+ add!("POST","/v1/orchestrate","ai",6,"Agent orchestra",json!({"task":"Compará Rust y Go para crear una API","mode":"split","agents":3,"stream":false}),None);
  add!("POST","/v1/images/generations","ai",10,"Image generator v1",json!({"prompt":"Landscape"}),Some("VERTICE_IMAGE_URL"));
  add!("POST","/v2/images/generations","ai",10,"Image generator v2",json!({"prompt":"Landscape"}),None);
  add!("POST","/v1/audio/speech","ai",4,"Speech",json!({"input":"Hola"}),Some("VERTICE_SPEECH_URL"));
@@ -140,7 +143,13 @@ async fn model_test_access(p:Arc<Platform>,state:Arc<AppState>,h:HeaderMap,start
 }
 
 async fn public_models(State(state):State<Arc<AppState>>)->Response{
- let aliases=super::unified_catalog(&state).await;
+ let data=observed_models(&state).await;
+ let verified_count=data.iter().filter(|m|m["status"]=="ok"||m["status"]=="verified").count();
+ let mut response=Json(json!({"data":data,"verified_count":verified_count})).into_response();
+ response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-cache"));response
+}
+async fn observed_models(state:&Arc<AppState>)->Vec<Value>{
+ let aliases=super::unified_catalog(state).await;
  let models:Vec<_>=aliases.keys().map(|id|super::dashboard::ModelMeta{
   id:id.clone(),object:"model",created:0,owned_by:"vertice".to_string()
  }).collect();
@@ -151,7 +160,7 @@ async fn public_models(State(state):State<Arc<AppState>>)->Response{
   guard.as_ref().filter(|r|super::now_ms().saturating_sub(r.started_at)<86_400_000)
    .map(|r|r.results.iter().map(|v|(v.id.clone(),(v.status.clone(),v.ms))).collect()).unwrap_or_default()
  };
- let data:Vec<_>=models.iter().map(|m|{
+ models.iter().map(|m|{
   let row=observed.get(m.id.as_str()).copied();
   let test=recent_tests.get(&m.id);
   let status=match test.map(|v|v.0.as_str()) {
@@ -160,10 +169,7 @@ async fn public_models(State(state):State<Arc<AppState>>)->Response{
   };
   let latency=test.map(|v|v.1).or_else(||row.and_then(|x|x["latency_ms"].as_u64()));
   json!({"id":m.id,"provider":"vertice","status":status,"latency_ms":latency})
- }).collect();
- let verified_count=data.iter().filter(|m|m["status"]=="ok"||m["status"]=="verified").count();
- let mut response=Json(json!({"data":data,"verified_count":verified_count})).into_response();
- response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-cache"));response
+ }).collect()
 }
 async fn usage(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
  let uid=user(&p,&h).await?;
@@ -363,12 +369,25 @@ async fn gate(State(p):State<Arc<Platform>>,req:Request,next:Next)->Response{
  let key=req.headers().get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer ")).filter(|v|v.starts_with("vrt_")&&v.len()==68).ok_or_else(unauthorized)?;
  let r=sqlx::query("SELECT k.user_id,k.scopes FROM vertice_v2.keys k JOIN vertice_v2.users u ON u.id=k.user_id WHERE k.hash=$1 AND NOT u.blocked AND (u.premium_until>$2 OR k.id IN (SELECT id FROM vertice_v2.keys WHERE user_id=u.id ORDER BY created_at,id LIMIT 3))").bind(hash(key)).bind(now()).fetch_optional(&p.db).await.map_err(db_err)?.ok_or_else(unauthorized)?;
  if !r.get::<Vec<String>,_>("scopes").iter().any(|x|x==e.category){return Err(forbidden())}
+ metered(p,e,r.get("user_id"),req,next).await
+ }
+ match run(p,req,next).await{Ok(r)=>r,Err(e)=>e.into_response()}
+}
+// The dashboard's orchestra uses the signed-in account instead of an API key; credits work the same.
+async fn session_gate(State(p):State<Arc<Platform>>,req:Request,next:Next)->Response{
+ async fn run(p:Arc<Platform>,req:Request,next:Next)->Result<Response>{
+ csrf(&p,req.headers())?;let uid=user(&p,req.headers()).await?;
+ let e=endpoints().iter().find(|e|e.path==orchestra::PATH).ok_or_else(unavailable)?;
+ metered(p,e,uid,req,next).await
+ }
+ match run(p,req,next).await{Ok(r)=>r,Err(e)=>e.into_response()}
+}
+async fn metered(p:Arc<Platform>,e:&'static Endpoint,uid:String,req:Request,next:Next)->Result<Response>{
  if !configured(e){return Err(unavailable())}
  let mut cost=e.cost;
  if let Some(r)=sqlx::query("SELECT enabled,cost FROM vertice_v2.endpoint_settings WHERE endpoint=$1").bind(e.path).fetch_optional(&p.db).await.map_err(db_err)?{
  if !r.get::<bool,_>("enabled"){return Err(err(503,"maintenance","Endpoint is in maintenance."))}cost=r.get("cost");
  }
- let uid:String=r.get("user_id");
  let permit=tokio::time::timeout(Duration::from_secs(25),p.queue.clone().acquire_owned()).await.map_err(|_|err(503,"queue_busy","Processing queue is busy; retry later."))?.map_err(|_|unavailable())?;
  let rid=reserve(&p,&uid,e.path,cost).await?;
  let started=std::time::Instant::now();
@@ -384,8 +403,6 @@ async fn gate(State(p):State<Arc<Platform>>,req:Request,next:Next)->Response{
  *response.body_mut()=Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
  }else{settle(&p,&rid,status.is_success(),status.as_u16(),Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64)).await?;drop(permit);}
  Ok(response)
- }
- match run(p,req,next).await{Ok(r)=>r,Err(e)=>e.into_response()}
 }
 fn env(name:&str)->Option<String>{std::env::var(name).ok().filter(|s|!s.is_empty())}
 fn google_configured()->bool {env("GOOGLE_CLIENT_ID").is_some()&&env("GOOGLE_CLIENT_SECRET").is_some()}
@@ -918,8 +935,9 @@ async fn private_admin_cache(req:Request,next:Next)->Response{
 }
 pub fn router(p:Arc<Platform>)->Router<Arc<AppState>>{
  let mut generic=Router::new();
- for e in endpoints().iter().filter(|e|!["/v1/models","/v1/chat/completions","/v1/audio/speech","/v1/audio/transcriptions"].contains(&e.path)){generic=if e.path.starts_with("/v1/quotum/"){if e.method=="GET"{generic.route(e.path,get(quotum))}else{generic.route(e.path,post(quotum))}}else if e.method=="GET"{generic.route(e.path,get(general))}else{generic.route(e.path,post(general))};}
- let api=Router::<Arc<AppState>>::new().route("/v1/models",get(super::models_endpoint)).route("/v1/chat/completions",post(super::chat_completions_endpoint)).merge(Router::new().route("/v1/audio/speech",post(media_public::speech)).route("/v1/audio/transcriptions",post(media_public::transcription).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024))).with_state::<Arc<AppState>>(p.clone())).merge(generic.with_state::<Arc<AppState>>(p.clone())).route_layer(middleware::from_fn_with_state(p.clone(),gate));
+ for e in endpoints().iter().filter(|e|!["/v1/models","/v1/chat/completions",orchestra::PATH,"/v1/audio/speech","/v1/audio/transcriptions"].contains(&e.path)){generic=if e.path.starts_with("/v1/quotum/"){if e.method=="GET"{generic.route(e.path,get(quotum))}else{generic.route(e.path,post(quotum))}}else if e.method=="GET"{generic.route(e.path,get(general))}else{generic.route(e.path,post(general))};}
+ let api=Router::<Arc<AppState>>::new().route("/v1/models",get(super::models_endpoint)).route("/v1/chat/completions",post(super::chat_completions_endpoint)).route(orchestra::PATH,post(orchestra::endpoint)).merge(Router::new().route("/v1/audio/speech",post(media_public::speech)).route("/v1/audio/transcriptions",post(media_public::transcription).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024))).with_state::<Arc<AppState>>(p.clone())).merge(generic.with_state::<Arc<AppState>>(p.clone())).route_layer(middleware::from_fn_with_state(p.clone(),gate));
+ let api=api.merge(Router::<Arc<AppState>>::new().route("/account/orchestrate",post(orchestra::endpoint)).route_layer(middleware::from_fn_with_state(p.clone(),session_gate)));
  let admin_platform=p.clone();
  let test_get=p.clone();
  let test_post=p.clone();

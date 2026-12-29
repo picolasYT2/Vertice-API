@@ -480,6 +480,10 @@ impl SseObserver {
             if value.get("error").is_some_and(|v| !v.is_null()) {
                 self.failed = true;
             }
+            // Orchestra runs deliver usable text before the merged answer.
+            if value.get("type").and_then(|t| t.as_str()) == Some("agent.done") {
+                self.first_text = true;
+            }
             let Some(choices) = value.get("choices").and_then(|c| c.as_array()) else {
                 return;
             };
