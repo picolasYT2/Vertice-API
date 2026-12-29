@@ -494,18 +494,34 @@ fn gmail_message(from:&str,to:&str,subject:&str,body:&str)->Result<String>{
  let raw=raw.replacen("Vértice API", "=?UTF-8?B?VsOp cnRpY2UgQVBJ?=".replace(' ',"").as_str(),1);
  Ok(URL_SAFE_NO_PAD.encode(raw.as_bytes()))
 }
+// Logs why Google refused (error code only, never tokens or addresses) and tells the user what to do.
+fn mail_rejected(stage:&str,status:u16,body:&str)->ApiError {
+ let v:Value=serde_json::from_str(body).unwrap_or_default();
+ let reason=v["error"].as_str().or_else(||v["error"]["details"][0]["reason"].as_str()).or_else(||v["error"]["errors"][0]["reason"].as_str()).or_else(||v["error"]["status"].as_str()).unwrap_or("unknown");
+ let reason:String=reason.chars().filter(|c|c.is_ascii_alphanumeric()||*c=='_').take(60).collect();
+ eprintln!("[vertice-mail] stage={stage} status={status} reason={reason}");
+ match (stage,reason.as_str()) {
+  ("token","invalid_grant"|"invalid_client"|"unauthorized_client")|("send","ACCESS_TOKEN_SCOPE_INSUFFICIENT"|"insufficientPermissions")=>err(503,"mail_reconnect_required","Gmail rechazó la conexión. El propietario debe volver a conectar Gmail desde Administración."),
+  (_,"SERVICE_DISABLED"|"accessNotConfigured")=>err(503,"mail_api_disabled","La API de Gmail no está habilitada en el proyecto de Google Cloud."),
+  _=>err(503,"mail_failed","No pudimos enviar el correo. Probá de nuevo en unos minutos."),
+ }
+}
+async fn mail_response(stage:&str,r:reqwest::Result<reqwest::Response>)->Result<String>{
+ let r=r.map_err(|_|mail_rejected(stage,0,""))?;let status=r.status();let body=r.text().await.unwrap_or_default();
+ if status.is_success(){Ok(body)}else{Err(mail_rejected(stage,status.as_u16(),&body))}
+}
 async fn gmail_send(p:&Platform,email:&str,subject:&str,body:&str)->Result<()>{
  let (from,client,secret,refresh)=if let Some((sender,refresh))=stored_mail(p).await? {
  (sender,env("GOOGLE_CLIENT_ID").ok_or_else(unavailable)?,env("GOOGLE_CLIENT_SECRET").ok_or_else(unavailable)?,refresh)
  } else {(env("GMAIL_USER").ok_or_else(unavailable)?,env("GMAIL_OAUTH_CLIENT_ID").ok_or_else(unavailable)?,env("GMAIL_OAUTH_CLIENT_SECRET").ok_or_else(unavailable)?,env("GMAIL_OAUTH_REFRESH_TOKEN").ok_or_else(unavailable)?)};
  let raw=gmail_message(&from,email,subject,body)?;
- let response=p.http.post("https://oauth2.googleapis.com/token")
+ let response=mail_response("token",p.http.post("https://oauth2.googleapis.com/token")
  .form(&[("grant_type","refresh_token"),("client_id",client.as_str()),("client_secret",secret.as_str()),("refresh_token",refresh.as_str())])
- .send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unavailable())?
- .json::<Value>().await.map_err(|_|unavailable())?;
- let access=response["access_token"].as_str().ok_or_else(unavailable)?;
- p.http.post("https://gmail.googleapis.com/gmail/v1/users/me/messages/send").bearer_auth(access)
- .json(&json!({"raw":raw})).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unavailable())?;
+ .send().await).await?;
+ let response:Value=serde_json::from_str(&response).map_err(|_|mail_rejected("token",200,""))?;
+ let access=response["access_token"].as_str().ok_or_else(||mail_rejected("token",200,""))?;
+ mail_response("send",p.http.post("https://gmail.googleapis.com/gmail/v1/users/me/messages/send").bearer_auth(access)
+ .json(&json!({"raw":raw})).send().await).await?;
  Ok(())
 }
 async fn send_mail(p:&Platform,email:&str,subject:&str,body:&str)->Result<()>{
@@ -536,11 +552,16 @@ async fn issue_email_token(p:&Platform,uid:&str,email:&str,purpose:&str)->Result
 async fn forgot(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<EmailRequest>)->Result<Json<Value>>{
  csrf(&p,&h)?;if !mail_configured(&p).await{return Err(unavailable())}
  let email=b.email.trim().to_lowercase();if email.len()>254{return Ok(Json(json!({"ok":true})))}
- if let Some(uid)=sqlx::query_scalar::<_,String>("SELECT id FROM vertice_v2.users WHERE email=$1 AND (password_hash IS NOT NULL OR google_sub IS NOT NULL) AND NOT blocked").bind(&email).fetch_optional(&p.db).await.map_err(db_err)?{let _=issue_email_token(&p,&uid,&email,"reset").await;}
+ if let Some(uid)=sqlx::query_scalar::<_,String>("SELECT id FROM vertice_v2.users WHERE email=$1 AND (password_hash IS NOT NULL OR google_sub IS NOT NULL) AND NOT blocked").bind(&email).fetch_optional(&p.db).await.map_err(db_err)?{
+  let sent=issue_email_token(&p,&uid,&email,"reset").await;
+  // Only the signed-in owner of the address learns that it failed; anyone else gets the same answer as for unknown emails.
+  if sent.is_err()&&user(&p,&h).await.is_ok_and(|u|u==uid){sent?;}
+ }
  Ok(Json(json!({"ok":true})))
 }
 async fn request_verify(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
- csrf(&p,&h)?;let uid=user(&p,&h).await?;let r=sqlx::query("SELECT email FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&p.db).await.map_err(db_err)?;
+ csrf(&p,&h)?;let uid=user(&p,&h).await?;let r=sqlx::query("SELECT email,verified FROM vertice_v2.users WHERE id=$1").bind(&uid).fetch_one(&p.db).await.map_err(db_err)?;
+ if r.get::<bool,_>("verified"){return Ok(Json(json!({"ok":true,"already_verified":true})))}
  issue_email_token(&p,&uid,&r.get::<String,_>("email"),"verify").await?;
  Ok(Json(json!({"ok":true})))
 }
@@ -928,6 +949,12 @@ mod tests {
   assert!(mime.contains("SG9sYSBtdW5kbw=="));
   assert!(gmail_message("sender@gmail.com","x@example.com\r\nBcc: bad@example.com","test","body").is_err());
   assert!(gmail_message("sender@gmail.com","x@example.com","test\r\nBcc: bad","body").is_err());
+ }
+ #[test] fn mail_errors_say_what_to_do(){
+  assert_eq!(mail_rejected("token",400,r#"{"error":"invalid_grant"}"#).code,"mail_reconnect_required");
+  assert_eq!(mail_rejected("send",403,r#"{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"SERVICE_DISABLED"}]}}"#).code,"mail_api_disabled");
+  assert_eq!(mail_rejected("send",403,r#"{"error":{"errors":[{"reason":"insufficientPermissions"}]}}"#).code,"mail_reconnect_required");
+  assert_eq!(mail_rejected("send",502,"<html>").code,"mail_failed");
  }
  #[test] fn webhook_event_is_forwarded_verbatim(){
   let raw="{ \"z\": 2.00,\n \"a\": \"\\u00e9\" }";let body=webhook_envelope(&json!({"webhook_id":"W"}),raw);
