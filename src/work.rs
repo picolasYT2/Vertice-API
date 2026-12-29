@@ -190,6 +190,8 @@ pub struct WorkService {
     complete: CompleteFn,
     notify: Notify,
     running: Mutex<bool>,
+    // Makes the "is anything active?" check and the enqueue a single step.
+    start: Mutex<()>,
 }
 
 impl WorkService {
@@ -245,6 +247,7 @@ impl WorkService {
             complete,
             notify: Notify::new(),
             running: Mutex::new(false),
+            start: Mutex::new(()),
         });
         let bg = Arc::clone(&svc);
         tokio::spawn(async move {
@@ -327,6 +330,17 @@ impl WorkService {
     }
 
     pub async fn start_space(&self, owner: &str, mut item: WorkItem, body: Value) -> Result<Value, WorkError> {
+        let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if prompt.is_empty() || prompt.chars().count() > 12_000 || model.is_empty() || !(self.has_model)(&model).await {
+            return Err(WorkError::new(
+                400,
+                "invalid_work_request",
+                "Ingresá una tarea de hasta 12.000 caracteres y elegí un modelo disponible.",
+            ));
+        }
+
+        let _start = self.start.lock().map_err(|_| WorkError::new(500, "db_error", "Error interno."))?;
         {
             let conn = self.db.lock().map_err(|_| WorkError::new(500, "db_error", "Error interno."))?;
             let member_active: i64 = conn
@@ -353,16 +367,6 @@ impl WorkService {
                     "Work está ocupado. Probá de nuevo en un momento.",
                 ));
             }
-        }
-
-        let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        if prompt.is_empty() || prompt.len() > 12_000 || model.is_empty() || !(self.has_model)(&model).await {
-            return Err(WorkError::new(
-                400,
-                "invalid_work_request",
-                "Ingresá una tarea de hasta 12.000 caracteres y elegí un modelo disponible.",
-            ));
         }
 
         if let Some(files_val) = body.get("files") {
@@ -508,6 +512,12 @@ impl WorkService {
                     item.events = item.events.split_off(start);
                 }
                 self.save_item(&owner, &mut item);
+            } else if let Ok(conn) = self.db.lock() {
+                // An unreadable row must not stay queued, or this loop would spin on it forever.
+                let _ = conn.execute(
+                    "UPDATE spaces SET state='failed' WHERE owner=?1 AND payload=?2",
+                    params![owner, payload],
+                );
             }
 
             if let Ok(mut running) = self.running.lock() {
@@ -560,8 +570,7 @@ No declares creado un archivo hasta que la herramienta confirme la escritura. No
                 .or_else(|| trimmed.strip_prefix("```"))
                 .unwrap_or(trimmed)
                 .trim()
-                .strip_suffix("```")
-                .unwrap_or(trimmed)
+                .trim_end_matches("```")
                 .trim();
 
             let parsed: Result<Value, _> = serde_json::from_str(normalized);

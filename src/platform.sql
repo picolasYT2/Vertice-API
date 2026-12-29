@@ -90,3 +90,13 @@ CREATE TABLE IF NOT EXISTS vertice_v2.mail_credentials (
  id integer PRIMARY KEY CHECK (id=1), sender text NOT NULL,
  encrypted_refresh text NOT NULL, updated_at bigint NOT NULL
 );
+
+-- Lookups used on every request, account page or cleanup cycle.
+CREATE INDEX IF NOT EXISTS keys_user ON vertice_v2.keys(user_id,created_at,id);
+CREATE INDEX IF NOT EXISTS bonus_user ON vertice_v2.bonus(user_id,expires_at);
+CREATE INDEX IF NOT EXISTS sessions_user ON vertice_v2.sessions(user_id);
+CREATE INDEX IF NOT EXISTS reservations_expiry ON vertice_v2.reservations(expires_at);
+CREATE INDEX IF NOT EXISTS notifications_user ON vertice_v2.notifications(user_id,created_at);
+CREATE INDEX IF NOT EXISTS errors_recent ON vertice_v2.errors(occurred_at);
+CREATE INDEX IF NOT EXISTS users_referrer ON vertice_v2.users(referred_by) WHERE referred_by IS NOT NULL;
+CREATE INDEX IF NOT EXISTS paypal_subscriptions_user ON vertice_v2.paypal_subscriptions(user_id);

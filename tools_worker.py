@@ -189,7 +189,7 @@ def search(kind, data):
         if not items:
             try:
                 result = ytdlp("ytsearch" + str(count) + ":" + q, flat=True)
-                items = [{"title": x.get("title"), "url": x.get("webpage_url") or ("https://www.youtube.com/watch?v=" + str(x.get("id", ""))), "id": x.get("id"), "duration": x.get("duration")} for x in result.get("entries", []) if x]
+                items = [{"title": x.get("title"), "url": x.get("webpage_url") or ("https://www.youtube.com/watch?v=" + str(x.get("id", ""))), "id": x.get("id"), "duration": x.get("duration")} for x in result.get("entries") or [] if x]
             except Failure:
                 pass
         if not items:
@@ -259,11 +259,11 @@ def download(kind, data):
     try:
         info = ytdlp(url)
         formats = []
-        for f in info.get("formats", []):
-            link = f.get("url", "")
+        for f in info.get("formats") or []:
+            link = f.get("url") or ""
             if link.startswith("https://") and (f.get("vcodec") != "none" or f.get("acodec") != "none"):
                 formats.append({k: f.get(k) for k in ("format_id", "ext", "height", "width", "vcodec", "acodec", "filesize")} | {"url": link})
-        if not formats and info.get("url", "").startswith("https://"):
+        if not formats and (info.get("url") or "").startswith("https://"):
             formats = [{"url": info["url"], "ext": info.get("ext")}]
         if not formats:
             raise Failure("No public media formats found", 502)

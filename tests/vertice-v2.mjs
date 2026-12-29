@@ -17,6 +17,8 @@ const many=await Promise.all(Array.from({length:20},()=>req('/v1/random/uuid','G
 assert.ok(many.every(([status,data])=>status===200&&data.uuid));
 assert.equal(new Set(many.map(([,d])=>d.uuid)).size,20);
 assert.equal((await req('/account/me'))[1].daily,278);
+assert.equal((await req('/v1/dev/json/format','POST',{text:'{"z":1,"a":2}'},key.key))[1].formatted.replace(/\s/g,''),'{"z":1,"a":2}');
+assert.equal((await fetch(base+'/account/holiday/1',{method:'POST',headers:{Cookie:cookie}})).status,403,'state-changing routes need the CSRF header');
 assert.equal((await req('/account/admin'))[0],403);
 assert.equal((await req('/account/keys','POST',{name:'Second',scopes:['tools','canvas','alight-motion']}))[0],200);
 assert.equal((await req('/account/keys','POST',{name:'Third',scopes:['ai']}))[0],200);

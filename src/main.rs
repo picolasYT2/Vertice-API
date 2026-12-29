@@ -27,13 +27,15 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
 use url::Url;
 use work::{extract_work_owner, WorkError, WorkService};
 
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const CATALOG_TTL_MS: u64 = 30_000;
+// How long an expired but healthy catalog may be served while it refreshes in the background.
+const CATALOG_STALE_MS: u64 = 10 * 60_000;
 const GPT_ALIAS: &str = "gpt6";
 const GPT_MODEL: &str = "gpt-6";
 const GPT_RETRY_DELAYS_MS: &[u64] = &[500, 1500];
@@ -141,7 +143,8 @@ struct KadoState {
     ready: bool,
     plain: String,
     stream: String,
-    busy: bool,
+    // One request at a time; the permit is released even if the client disconnects.
+    slot: Arc<Semaphore>,
 }
 
 struct FreepiState {
@@ -150,7 +153,8 @@ struct FreepiState {
     ready: bool,
     plain: String,
     stream: String,
-    busy: bool,
+    // One request at a time; the permit is released even if the client disconnects.
+    slot: Arc<Semaphore>,
 }
 
 struct VeniceGuestState {
@@ -170,7 +174,8 @@ struct PuterState {
     status: String,
     day: String,
     count: u32,
-    active: u32,
+    // Concurrent public requests; permits are released even if the client disconnects.
+    slots: Arc<Semaphore>,
     helper: Option<Arc<PuterHelper>>,
 }
 
@@ -198,11 +203,13 @@ struct SelftestState {
     results: Vec<Value>,
 }
 
+pub(crate) type UnifiedCatalog = Arc<std::collections::BTreeMap<String, Vec<String>>>;
+
 struct AppState {
     client: Client,
     config: Config,
     free_providers: Vec<Arc<FreeProvider>>,
-    unified: Mutex<(u64, std::collections::BTreeMap<String, Vec<String>>)>,
+    unified: Mutex<(u64, UnifiedCatalog)>,
     metrics: Arc<DashboardMetrics>,
     work: Arc<WorkService>,
     assets: HashMap<String, Asset>,
@@ -487,9 +494,9 @@ fn canonical_model(id: &str) -> String {
     s
 }
 
-pub(crate) async fn unified_catalog(state: &AppState) -> std::collections::BTreeMap<String, Vec<String>> {
+pub(crate) async fn unified_catalog(state: &AppState) -> UnifiedCatalog {
     let mut cache = state.unified.lock().await;
-    if cache.0 > now_ms() { return cache.1.clone(); }
+    if cache.0 > now_ms() { return Arc::clone(&cache.1); }
     let mut aliases = std::collections::BTreeMap::<String, Vec<String>>::new();
     let mut add = |id: String| {
         let name = canonical_model(&id);
@@ -510,7 +517,8 @@ pub(crate) async fn unified_catalog(state: &AppState) -> std::collections::BTree
         for m in models { add(m.id); }
     }
     if state.puter.lock().await.ready { add(PUTER_PUBLIC_ID.to_string()); }
-    *cache = (now_ms() + 15_000, aliases.clone());
+    let aliases = Arc::new(aliases);
+    *cache = (now_ms() + 15_000, Arc::clone(&aliases));
     aliases
 }
 
@@ -524,10 +532,26 @@ async fn resolve_model(state: &AppState, model_id: &str) -> Result<RouteTarget, 
         return resolve_model_legacy(state, model_id).await;
     }
     let mut routes = Vec::new();
-    for id in ids {
+    let mut seen = HashSet::new();
+    for id in ids.iter() {
         if id == PUTER_PUBLIC_ID { continue; }
-        if let Ok(route) = resolve_model_legacy(state, id).await { routes.push(route); }
+        match resolve_model_legacy(state, id).await {
+            Ok(RouteTarget::Free { primary, fallbacks }) => {
+                // Aliases of one model share routes; try each credential only once.
+                let mut unique = std::iter::once(primary).chain(fallbacks).filter(|c| {
+                    seen.insert((c.provider.id.clone(), c.provider.slot.clone(), c.catalog_model.clone()))
+                });
+                if let Some(primary) = unique.next() {
+                    let fallbacks = unique.collect();
+                    routes.push(RouteTarget::Free { primary, fallbacks });
+                }
+            }
+            Ok(route) => routes.push(route),
+            Err(_) => {}
+        }
     }
+    // Routes cooling down after a recent failure go last (stable sort keeps the rest in order).
+    routes.sort_by_key(|r| matches!(r, RouteTarget::Free { primary, .. } if primary.cooling));
     if routes.is_empty() {
         return Err(ApiError::new(503, "model_unavailable", "El modelo no tiene una ruta disponible."));
     }
@@ -878,11 +902,25 @@ async fn load_regular_catalog(
     {
         let guard = provider.catalog.lock().await;
         if let Some(cat) = guard.as_ref() {
-            if cat.expires_at > now_ms() {
+            let now = now_ms();
+            let stale = cat.state == "ok" && now < cat.expires_at + CATALOG_STALE_MS;
+            if cat.expires_at > now || stale {
+                if cat.expires_at <= now && provider.catalog_lock.try_lock().is_ok() {
+                    let (client, provider) = (client.clone(), Arc::clone(provider));
+                    tokio::spawn(async move { refresh_regular_catalog(&client, &provider, timeout_ms).await });
+                }
                 return (cat.state.clone(), cat.models.clone(), cat.error.clone());
             }
         }
     }
+    refresh_regular_catalog(client, provider, timeout_ms).await
+}
+
+async fn refresh_regular_catalog(
+    client: &Client,
+    provider: &RegularProvider,
+    timeout_ms: u64,
+) -> (String, Vec<ModelMeta>, Option<String>) {
     let _lock = provider.catalog_lock.lock().await;
     {
         let guard = provider.catalog.lock().await;
@@ -1140,9 +1178,12 @@ fn public_sse(
             loop {
                 if ended && pending.is_empty() { return None; }
                 let mut out = Vec::new();
-                while let Some(end) = pending.iter().position(|b| *b == b'\n') {
-                    let line: Vec<u8> = pending.drain(..=end).collect();
-                    if let Ok(text) = std::str::from_utf8(&line) {
+                // Consume every complete line, plus the unterminated last one at the end.
+                let complete = if ended { pending.len() } else { pending.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1) };
+                let rest = pending.split_off(complete);
+                let ready = std::mem::replace(&mut pending, rest);
+                for line in ready.split_inclusive(|b| *b == b'\n') {
+                    if let Ok(text) = std::str::from_utf8(line) {
                         if let Some(data) = text.trim_end().strip_prefix("data:") {
                             if let Ok(mut event) = serde_json::from_str::<Value>(data.trim()) {
                                 if event.get("model").is_some() { event["model"] = Value::String(name.clone()); }
@@ -1152,9 +1193,8 @@ fn public_sse(
                             }
                         }
                     }
-                    out.extend_from_slice(&line);
+                    out.extend_from_slice(line);
                 }
-                if ended && !pending.is_empty() { out.append(&mut pending); }
                 if !out.is_empty() { return Some((Ok(Bytes::from(out)), (stream, pending, name, ended))); }
                 if pending.len() > 1_048_576 {
                     ended = true;
@@ -1255,8 +1295,10 @@ async fn call_chat_route(
             for candidate in std::iter::once(primary).chain(fallbacks.into_iter()) {
                 let mut req_body = body.clone();
                 req_body["model"] = Value::String(candidate.model.clone());
+                // Limits the wait for a valid answer (or for the first token when streaming).
+                // A stream that has already started keeps the full request timeout.
                 let attempt_timeout = timeout.min(Duration::from_secs(40));
-                let res: Result<ChatResult, ApiError> = async {
+                let attempt = async {
                     let resp = call_provider_raw(
                         &state.client,
                         &candidate.provider.id,
@@ -1264,7 +1306,7 @@ async fn call_chat_route(
                         Some(&candidate.provider.key),
                         true,
                         "chat/completions",
-                        attempt_timeout,
+                        timeout,
                         Some(req_body),
                         Some(&candidate.catalog_model),
                         Some(&candidate.provider),
@@ -1301,8 +1343,14 @@ async fn call_chat_route(
                         result["model"] = Value::String(requested_model.clone());
                         Ok(ChatResult::Json(result))
                     }
-                }
-                .await;
+                };
+                let res: Result<ChatResult, ApiError> = tokio::time::timeout(attempt_timeout, attempt)
+                    .await
+                    .unwrap_or_else(|_| Err(ApiError::new(
+                        504,
+                        "provider_timeout",
+                        "El proveedor superó el tiempo de espera.",
+                    )));
 
                 match res {
                     Ok(ok) => {
@@ -1874,7 +1922,7 @@ async fn dashboard_model_test_post(State(state): State<Arc<AppState>>, headers: 
 // Tests run server-side without reserving or deducting Vértice account credits.
 // The upstream inference calls may still be billed to the service operator.
 pub(crate) async fn start_model_test(state: Arc<AppState>, public: bool) -> Response {
-    let models: Vec<String> = unified_catalog(&state).await.into_keys().collect();
+    let models: Vec<String> = unified_catalog(&state).await.keys().cloned().collect();
     let total = models.len();
     if total == 0 {
         return ApiError::new(503, "catalog_unavailable", "No hay modelos disponibles para probar.").into_response();
@@ -1931,14 +1979,14 @@ pub(crate) async fn start_model_test(state: Arc<AppState>, public: bool) -> Resp
                                 "stream": false,
                                 "max_tokens": 256,
                             });
-                            if matches!(&route, RouteTarget::Free { primary, .. } if matches!(primary.provider.id.as_str(), "unorouter" | "freemodel")) {
-                                body.as_object_mut().unwrap().remove("max_tokens");
-                                body["max_completion_tokens"] = Value::from(512);
-                            }
                             let route = match route {
                                 RouteTarget::Unified { mut routes, .. } if !routes.is_empty() => routes.remove(0),
                                 other => other,
                             };
+                            if matches!(&route, RouteTarget::Free { primary, .. } if matches!(primary.provider.id.as_str(), "unorouter" | "freemodel")) {
+                                body.as_object_mut().unwrap().remove("max_tokens");
+                                body["max_completion_tokens"] = Value::from(512);
+                            }
                             match call_chat_route(&st, route, &body, Duration::from_secs(32)).await {
                                 Ok(ChatResult::Json(data)) => {
                                     let reply = data
@@ -2002,20 +2050,18 @@ async fn kado_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, body:
     if !admin_authenticated(&state, &headers).await {
         return ApiError::new(401, "admin_required", "Kado está en prueba privada. Ingresá desde el Dashboard.").into_response();
     }
-    let (key, user) = {
-        let mut k = state.kado.lock().await;
+    let (key, user, _permit) = {
+        let k = state.kado.lock().await;
         if !k.ready {
             return ApiError::new(503, "kado_unavailable", "Kado todavía no superó las pruebas de conexión.").into_response();
         }
-        if k.busy {
+        let Ok(permit) = k.slot.clone().try_acquire_owned() else {
             return ApiError::new(429, "kado_busy", "Ya hay una respuesta de Kado en curso.").into_response();
-        }
-        k.busy = true;
-        (k.key.clone(), k.user.clone())
+        };
+        (k.key.clone(), k.user.clone(), permit)
     };
     let sfs = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
     if !matches!(sfs, None | Some("same-origin") | Some("none")) {
-        state.kado.lock().await.busy = false;
         return ApiError::new(403, "invalid_origin", "Abrí el chat desde Vértice.").into_response();
     }
     let res = async {
@@ -2077,7 +2123,6 @@ async fn kado_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, body:
         }
     }
     .await;
-    state.kado.lock().await.busy = false;
     match res {
         Ok(r) => r,
         Err(e) => e.into_response(),
@@ -2102,16 +2147,15 @@ async fn freepi_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     if !admin_authenticated(&state, &headers).await {
         return ApiError::new(401, "admin_required", "Freepi está en prueba privada. Ingresá desde el Dashboard.").into_response();
     }
-    let key = {
-        let mut f = state.freepi.lock().await;
+    let (key, _permit) = {
+        let f = state.freepi.lock().await;
         if !f.ready {
             return ApiError::new(503, "freepi_unavailable", "Freepi todavía no superó las pruebas de conexión.").into_response();
         }
-        if f.busy {
+        let Ok(permit) = f.slot.clone().try_acquire_owned() else {
             return ApiError::new(429, "freepi_busy", "Ya hay una respuesta de Freepi en curso.").into_response();
-        }
-        f.busy = true;
-        f.key.clone()
+        };
+        (f.key.clone(), permit)
     };
     let res = async {
         let body = read_json_body(&headers, body).await?;
@@ -2174,7 +2218,6 @@ async fn freepi_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
         }
     }
     .await;
-    state.freepi.lock().await.busy = false;
     match res {
         Ok(r) => r,
         Err(e) => e.into_response(),
@@ -2369,7 +2412,7 @@ async fn puter_public_chat(state: &AppState, body: Value) -> Response {
         return ApiError::new(413, "prompt_too_large", "El mensaje es demasiado largo.").into_response();
     }
 
-    let helper = {
+    let (helper, permit) = {
         let mut p = state.puter.lock().await;
         if !p.ready {
             return ApiError::new(503, "puter_unavailable", "Puter no está disponible.").into_response();
@@ -2379,12 +2422,12 @@ async fn puter_public_chat(state: &AppState, body: Value) -> Response {
             p.day = today;
             p.count = 0;
         }
-        if p.count >= 300 || p.active >= 2 {
+        let permit = p.slots.clone().try_acquire_owned();
+        let (true, Ok(permit)) = (p.count < 300, permit) else {
             return ApiError::new(429, "puter_limit", "Puter alcanzó el límite de uso público.").into_response();
-        }
+        };
         p.count += 1;
-        p.active += 1;
-        p.helper.clone()
+        (p.helper.clone(), permit)
     };
 
     let res = if let Some(h) = helper {
@@ -2392,7 +2435,7 @@ async fn puter_public_chat(state: &AppState, body: Value) -> Response {
     } else {
         Err("unavailable".to_string())
     };
-    state.puter.lock().await.active -= 1;
+    drop(permit);
 
     match res {
         Ok(content) if !content.is_empty() => {
@@ -2662,7 +2705,7 @@ async fn main() {
         client,
         config,
         free_providers,
-        unified: Mutex::new((0, std::collections::BTreeMap::new())),
+        unified: Mutex::new((0, UnifiedCatalog::default())),
         metrics,
         work,
         assets,
@@ -2679,7 +2722,7 @@ async fn main() {
             ready: false,
             plain: "pending".to_string(),
             stream: "pending".to_string(),
-            busy: false,
+            slot: Arc::new(Semaphore::new(1)),
         }),
         freepi: Mutex::new(FreepiState {
             configured: freepi_configured,
@@ -2687,7 +2730,7 @@ async fn main() {
             ready: false,
             plain: "pending".to_string(),
             stream: "pending".to_string(),
-            busy: false,
+            slot: Arc::new(Semaphore::new(1)),
         }),
         venice: Mutex::new(VeniceGuestState {
             status: "pending".to_string(),
@@ -2703,7 +2746,7 @@ async fn main() {
             },
             day: String::new(),
             count: 0,
-            active: 0,
+            slots: Arc::new(Semaphore::new(2)),
             helper: None,
         }),
         selftest: Mutex::new(SelftestState {
@@ -2718,15 +2761,15 @@ async fn main() {
         let client = state.client.clone();
         let fp = Arc::clone(fp);
         tokio::spawn(async move {
-            verify_free_provider(&client, Arc::clone(&fp)).await;
-            let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
-            interval.tick().await;
+            // A failed catalog takes every model of the provider offline, so retry
+            // sooner (1, 2, 4… minutes) instead of waiting for the regular cycle.
+            const CYCLE_SECS: u64 = 15 * 60;
+            let mut retry = 60;
             loop {
-                interval.tick().await;
-                let testing = fp.state.lock().await.testing;
-                if !testing {
-                    verify_free_provider(&client, Arc::clone(&fp)).await;
-                }
+                verify_free_provider(&client, Arc::clone(&fp)).await;
+                let wait = if fp.state.lock().await.error.is_some() { retry } else { CYCLE_SECS };
+                retry = if wait == CYCLE_SECS { 60 } else { (retry * 2).min(CYCLE_SECS) };
+                tokio::time::sleep(Duration::from_secs(wait)).await;
             }
         });
     }
@@ -3080,5 +3123,27 @@ mod unified_model_tests {
         assert_ne!(canonical_model("deepseek-v4.1-pro"), canonical_model("deepseek-v4.1-flash"));
         assert_ne!(canonical_model("deepseek-v4.1-flash"), canonical_model("deepseek-v4.1-flash-uncensored"));
         assert_eq!(canonical_model("ryna/deepseek-v4-1-flash"), "deepseek-v4.1-flash");
+    }
+
+    // Hides upstream names in every event, however the bytes are split and even without a final newline.
+    #[tokio::test]
+    async fn sse_never_leaks_the_upstream_model() {
+        use futures_util::StreamExt;
+        let raw = "data: {\"model\":\"secret/up\",\"provider\":\"p\",\"choices\":[{\"delta\":{\"content\":\"ñ\"}}]}\n\ndata: [DONE]\n\ndata: {\"model\":\"secret/up\"}";
+        for size in [1, 7, 4096] {
+            let chunks: Vec<_> = raw.as_bytes().chunks(size).map(|c| Ok(bytes::Bytes::copy_from_slice(c))).collect();
+            let out: Vec<_> = super::public_sse(Box::pin(futures_util::stream::iter(chunks)), "public".into()).collect().await;
+            let text = String::from_utf8(out.into_iter().flat_map(|c| c.unwrap().to_vec()).collect()).unwrap();
+            assert!(!text.contains("secret") && !text.contains("provider"), "{text}");
+            assert_eq!(text.matches("\"public\"").count(), 2);
+            assert!(text.contains("ñ") && text.contains("\n\ndata: [DONE]\n\n"));
+        }
+    }
+
+    // Clients rely on JSON Schema property order for structured outputs.
+    #[test]
+    fn json_key_order_is_preserved() {
+        let raw = r#"{"zeta":1,"alpha":2}"#;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(raw).unwrap().to_string(), raw);
     }
 }

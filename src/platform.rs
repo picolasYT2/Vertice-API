@@ -62,9 +62,12 @@ impl Platform {
   Ok(p)
  }
 }
-#[derive(Clone)]
 struct Endpoint {method:&'static str,path:&'static str,category:&'static str,cost:i64,title:&'static str,example:Value,provider:Option<&'static str>}
-fn endpoints()->Vec<Endpoint> {
+fn endpoints()->&'static [Endpoint] {
+ static REGISTRY:std::sync::OnceLock<Vec<Endpoint>>=std::sync::OnceLock::new();
+ REGISTRY.get_or_init(build_endpoints)
+}
+fn build_endpoints()->Vec<Endpoint> {
  let mut v=vec![];
  macro_rules! add {($m:literal,$p:literal,$c:literal,$cost:literal,$t:literal,$example:expr,$env:expr)=>{v.push(Endpoint{method:$m,path:$p,category:$c,cost:$cost,title:$t,example:$example,provider:$env});}}
  add!("GET","/v1/quotum/models","ai",0,"Quotum model catalog",json!({}),Some("QUOTUM_API_KEY"));
@@ -142,14 +145,14 @@ async fn public_models(State(state):State<Arc<AppState>>)->Response{
   id:id.clone(),object:"model",created:0,owned_by:"vertice".to_string()
  }).collect();
  let snapshot=state.metrics.snapshot(&models,&std::collections::HashSet::new(),false,&std::collections::HashSet::new());
- let observed=snapshot["models"].as_array();
+ let observed:HashMap<&str,&Value>=snapshot["models"].as_array().into_iter().flatten().filter_map(|x|Some((x["id"].as_str()?,x))).collect();
  let recent_tests:std::collections::HashMap<String,(String,u64)>={
   let guard=state.model_test.lock().await;
   guard.as_ref().filter(|r|super::now_ms().saturating_sub(r.started_at)<86_400_000)
    .map(|r|r.results.iter().map(|v|(v.id.clone(),(v.status.clone(),v.ms))).collect()).unwrap_or_default()
  };
  let data:Vec<_>=models.iter().map(|m|{
-  let row=observed.and_then(|a|a.iter().find(|x|x["id"].as_str()==Some(m.id.as_str())));
+  let row=observed.get(m.id.as_str()).copied();
   let test=recent_tests.get(&m.id);
   let status=match test.map(|v|v.0.as_str()) {
    Some("active")=>"verified",Some("limited")=>"limited",Some("failed")=>"failed",
@@ -180,11 +183,11 @@ async fn holiday(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>
  Ok(Json(json!({"now":now(),"start":HOLIDAY_START,"end":HOLIDAY_END,"claims":claims})))
 }
 async fn holiday_claim(State(p):State<Arc<Platform>>,h:HeaderMap,Path(day):Path<i64>)->Result<Json<Value>>{
- let uid=user(&p,&h).await?; let t=now(); if !(1..=7).contains(&day)||t<HOLIDAY_START+(day-1)*DAY||t>=HOLIDAY_END{return Err(err(400,"unavailable","Reward is not available."))}
+ csrf(&p,&h)?;let uid=user(&p,&h).await?; let t=now(); if !(1..=7).contains(&day)||t<HOLIDAY_START+(day-1)*DAY||t>=HOLIDAY_END{return Err(err(400,"unavailable","Reward is not available."))}
  let mut tx=p.db.begin().await.map_err(db_err)?;
  let inserted=sqlx::query("INSERT INTO vertice_v2.holiday_claims(user_id,day) VALUES($1,$2) ON CONFLICT DO NOTHING").bind(&uid).bind(day).execute(&mut *tx).await.map_err(db_err)?.rows_affected();
  if inserted==0{return Err(err(409,"claimed","Reward already claimed."))}
- let reward=if day==7 {sqlx::query("UPDATE vertice_v2.users SET daily=CASE WHEN premium_until<=$2 THEN 10000 ELSE daily END,premium_until=GREATEST(premium_until,$2)+$3 WHERE id=$1").bind(&uid).bind(t).bind(3*DAY).execute(&mut *tx).await.map_err(db_err)?;json!({"premium_days":3})}else{let amount=day*25;sqlx::query("INSERT INTO vertice_v2.bonus VALUES($1,$2,$3,$4,'holiday')").bind(id()).bind(&uid).bind(amount).bind(t+30*DAY).execute(&mut *tx).await.map_err(db_err)?;json!({"credits":amount})};
+ let reward=if day==7 {sqlx::query("UPDATE vertice_v2.users SET daily=CASE WHEN premium_until<=$2 THEN 10000 ELSE daily END,bank=CASE WHEN premium_until<=$2 THEN 0 ELSE bank END,cycle_at=CASE WHEN premium_until<=$2 AND cycle_at>0 THEN $2 ELSE cycle_at END,premium_until=GREATEST(premium_until,$2)+$3 WHERE id=$1").bind(&uid).bind(t).bind(3*DAY).execute(&mut *tx).await.map_err(db_err)?;json!({"premium_days":3})}else{let amount=day*25;sqlx::query("INSERT INTO vertice_v2.bonus VALUES($1,$2,$3,$4,'holiday')").bind(id()).bind(&uid).bind(amount).bind(t+30*DAY).execute(&mut *tx).await.map_err(db_err)?;json!({"credits":amount})};
  tx.commit().await.map_err(db_err)?;Ok(Json(reward))
 }
 
@@ -313,16 +316,16 @@ async fn revoke_key(State(p):State<Arc<Platform>>,h:HeaderMap,Path(key):Path<Str
  Ok(Json(json!({"revoked":count==1})))
 }
 #[derive(Serialize,Deserialize)] struct BonusSpend {id:String,amount:i64}
-async fn reserve(p:&Platform,uid:&str,e:&Endpoint)->Result<String>{
- let mut tx=p.db.begin().await.map_err(db_err)?;let b=refresh(&mut tx,uid,e.cost>0).await?;
- let daily=b.daily.min(e.cost);let bank=b.bank.min(e.cost-daily);let mut remain=e.cost-daily-bank;let mut bonuses=vec![];
+async fn reserve(p:&Platform,uid:&str,path:&str,cost:i64)->Result<String>{
+ let mut tx=p.db.begin().await.map_err(db_err)?;let b=refresh(&mut tx,uid,cost>0).await?;
+ let daily=b.daily.min(cost);let bank=b.bank.min(cost-daily);let mut remain=cost-daily-bank;let mut bonuses=vec![];
  if remain>0{
  let rows=sqlx::query("SELECT id,balance FROM vertice_v2.bonus WHERE user_id=$1 AND expires_at>$2 AND balance>0 ORDER BY expires_at FOR UPDATE").bind(uid).bind(now()).fetch_all(&mut *tx).await.map_err(db_err)?;
  for r in rows{let bid:String=r.get("id");let take=remain.min(r.get("balance"));sqlx::query("UPDATE vertice_v2.bonus SET balance=balance-$2 WHERE id=$1").bind(&bid).bind(take).execute(&mut *tx).await.map_err(db_err)?;bonuses.push(BonusSpend{id:bid,amount:take});remain-=take;if remain==0{break}}
  }
  if remain>0{return Err(err(429,"insufficient_credits","Not enough credits."))}
  sqlx::query("UPDATE vertice_v2.users SET daily=daily-$2,bank=bank-$3 WHERE id=$1").bind(uid).bind(daily).bind(bank).execute(&mut *tx).await.map_err(db_err)?;
- let rid=id();sqlx::query("INSERT INTO vertice_v2.reservations VALUES($1,$2,$3,$4,$5,$6,$7,$8)").bind(&rid).bind(uid).bind(e.path).bind(b.cycle).bind(daily).bind(bank).bind(json!(bonuses)).bind(now()+15*60).execute(&mut *tx).await.map_err(db_err)?;tx.commit().await.map_err(db_err)?;Ok(rid)
+ let rid=id();sqlx::query("INSERT INTO vertice_v2.reservations VALUES($1,$2,$3,$4,$5,$6,$7,$8)").bind(&rid).bind(uid).bind(path).bind(b.cycle).bind(daily).bind(bank).bind(json!(bonuses)).bind(now()+15*60).execute(&mut *tx).await.map_err(db_err)?;tx.commit().await.map_err(db_err)?;Ok(rid)
 }
 async fn settle(p:&Platform,rid:&str,success:bool,status:u16,elapsed_ms:Option<i64>)->Result<()>{
  let mut tx=p.db.begin().await.map_err(db_err)?;
@@ -356,25 +359,28 @@ async fn settle(p:&Platform,rid:&str,success:bool,status:u16,elapsed_ms:Option<i
 }
 async fn gate(State(p):State<Arc<Platform>>,req:Request,next:Next)->Response{
  async fn run(p:Arc<Platform>,req:Request,next:Next)->Result<Response>{
- let path=req.uri().path().to_string();let mut e=endpoints().into_iter().find(|e|e.path==path&&e.method==req.method().as_str()).ok_or_else(||err(404,"not_found","Endpoint not found."))?;
+ let path=req.uri().path().to_string();let e=endpoints().iter().find(|e|e.path==path&&e.method==req.method().as_str()).ok_or_else(||err(404,"not_found","Endpoint not found."))?;
  let key=req.headers().get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer ")).filter(|v|v.starts_with("vrt_")&&v.len()==68).ok_or_else(unauthorized)?;
  let r=sqlx::query("SELECT k.user_id,k.scopes FROM vertice_v2.keys k JOIN vertice_v2.users u ON u.id=k.user_id WHERE k.hash=$1 AND NOT u.blocked AND (u.premium_until>$2 OR k.id IN (SELECT id FROM vertice_v2.keys WHERE user_id=u.id ORDER BY created_at,id LIMIT 3))").bind(hash(key)).bind(now()).fetch_optional(&p.db).await.map_err(db_err)?.ok_or_else(unauthorized)?;
  if !r.get::<Vec<String>,_>("scopes").iter().any(|x|x==e.category){return Err(forbidden())}
- if !configured(&e){return Err(unavailable())}
+ if !configured(e){return Err(unavailable())}
+ let mut cost=e.cost;
  if let Some(r)=sqlx::query("SELECT enabled,cost FROM vertice_v2.endpoint_settings WHERE endpoint=$1").bind(e.path).fetch_optional(&p.db).await.map_err(db_err)?{
- if !r.get::<bool,_>("enabled"){return Err(err(503,"maintenance","Endpoint is in maintenance."))}e.cost=r.get("cost");
+ if !r.get::<bool,_>("enabled"){return Err(err(503,"maintenance","Endpoint is in maintenance."))}cost=r.get("cost");
  }
  let uid:String=r.get("user_id");
  let permit=tokio::time::timeout(Duration::from_secs(25),p.queue.clone().acquire_owned()).await.map_err(|_|err(503,"queue_busy","Processing queue is busy; retry later."))?.map_err(|_|unavailable())?;
- let rid=reserve(&p,&uid,&e).await?;
+ let rid=reserve(&p,&uid,e.path,cost).await?;
  let started=std::time::Instant::now();
  let mut response=match tokio::time::timeout(Duration::from_secs(180),next.run(req)).await{Ok(r)=>r,Err(_)=>{settle(&p,&rid,false,504,None).await?;return Err(err(504,"timeout","Request timed out."))}};
  let status=response.status();let sse=response.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).is_some_and(|v|v.starts_with("text/event-stream"));
  if status.is_success()&&sse{
  let mut stream=std::mem::replace(response.body_mut(),Body::empty()).into_data_stream();let (tx,rx)=tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes,std::io::Error>>(16);
  tokio::spawn(async move {let _permit=permit;let mut observer=super::dashboard::SseObserver::new();let result=tokio::time::timeout(Duration::from_secs(180),async{
- while let Some(item)=stream.next().await{let chunk=item.map_err(|_|())?;observer.feed(&chunk,||{});tx.send(Ok(chunk)).await.map_err(|_|())?;}Ok::<(),()>(())
- }).await;observer.finish();let ok=matches!(result,Ok(Ok(())))&&observer.outcome()=="ok";let _=settle(&p,&rid,ok,if ok{200}else{502},Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64)).await;});
+ while let Some(item)=stream.next().await{let chunk=item.map_err(|_|())?;observer.feed(&chunk,||{});if tx.send(Ok(chunk)).await.is_err(){return Ok(true)}}Ok::<bool,()>(false)
+ }).await;observer.finish();
+ // A client that hangs up after receiving text already used the model: only undelivered answers are refunded.
+ let ok=match result{Ok(Ok(false))=>observer.outcome()=="ok",Ok(Ok(true))=>observer.first_text&&!observer.failed,_=>false};let _=settle(&p,&rid,ok,if ok{200}else{502},Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64)).await;});
  *response.body_mut()=Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
  }else{settle(&p,&rid,status.is_success(),status.as_u16(),Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64)).await?;drop(permit);}
  Ok(response)
@@ -579,7 +585,10 @@ async fn cancel_subscription(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<
  csrf(&p,&h)?;let uid=user(&p,&h).await?;let access=paypal_token(&p).await?;
  let ids=sqlx::query_scalar::<_,String>("SELECT subscription_id FROM vertice_v2.paypal_subscriptions WHERE user_id=$1").bind(&uid).fetch_all(&p.db).await.map_err(db_err)?;
  let mut cancelled=0;
- for sid in ids{let d=p.http.get(format!("{}/v1/billing/subscriptions/{sid}",paypal_base())).bearer_auth(&access).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unavailable())?.json::<Value>().await.map_err(|_|unavailable())?;
+ for sid in ids{let d=p.http.get(format!("{}/v1/billing/subscriptions/{sid}",paypal_base())).bearer_auth(&access).send().await.map_err(|_|unavailable())?;
+ // PayPal forgets checkouts that were never approved; they must not block cancelling the active one.
+ if d.status().as_u16()==404{continue}
+ let d=d.error_for_status().map_err(|_|unavailable())?.json::<Value>().await.map_err(|_|unavailable())?;
  if d["custom_id"].as_str()!=Some(uid.as_str()){return Err(forbidden())}
  if d["status"]=="ACTIVE"||d["status"]=="SUSPENDED"{
  p.http.post(format!("{}/v1/billing/subscriptions/{sid}/cancel",paypal_base())).bearer_auth(&access).json(&json!({"reason":"User cancelled automatic renewal in Vertice API"})).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unavailable())?;cancelled+=1;
@@ -587,10 +596,14 @@ async fn cancel_subscription(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<
  // Keep premium_until and bank unchanged until the paid period actually ends.
  Ok(Json(json!({"cancelled":cancelled})))
 }
-async fn paypal_webhook(State(p):State<Arc<Platform>>,h:HeaderMap,Json(event):Json<Value>)->Result<Json<Value>>{
+fn webhook_envelope(headers:&Value,raw:&str)->String{let mut s=headers.to_string();s.pop();s.push_str(",\"webhook_event\":");s.push_str(raw);s.push('}');s}
+async fn paypal_webhook(State(p):State<Arc<Platform>>,h:HeaderMap,body:bytes::Bytes)->Result<Json<Value>>{
+ let raw=std::str::from_utf8(&body).map_err(|_|bad("Invalid JSON"))?;let event:Value=serde_json::from_str(raw).map_err(|_|bad("Invalid JSON"))?;
  let access=paypal_token(&p).await?;let wh=env("PAYPAL_WEBHOOK_ID").ok_or_else(unavailable)?;
  let get=|name:&str| h.get(name).and_then(|v|v.to_str().ok()).ok_or_else(unauthorized);
- let verification=p.http.post(format!("{}/v1/notifications/verify-webhook-signature",paypal_base())).bearer_auth(&access).json(&json!({"auth_algo":get("paypal-auth-algo")?,"cert_url":get("paypal-cert-url")?,"transmission_id":get("paypal-transmission-id")?,"transmission_sig":get("paypal-transmission-sig")?,"transmission_time":get("paypal-transmission-time")?,"webhook_id":wh,"webhook_event":event})).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unauthorized())?.json::<Value>().await.map_err(|_|unauthorized())?;
+ // PayPal signs the exact bytes it sent, so the event is forwarded verbatim instead of re-serialized.
+ let headers=json!({"auth_algo":get("paypal-auth-algo")?,"cert_url":get("paypal-cert-url")?,"transmission_id":get("paypal-transmission-id")?,"transmission_sig":get("paypal-transmission-sig")?,"transmission_time":get("paypal-transmission-time")?,"webhook_id":wh});
+ let verification=p.http.post(format!("{}/v1/notifications/verify-webhook-signature",paypal_base())).bearer_auth(&access).header(header::CONTENT_TYPE,"application/json").body(webhook_envelope(&headers,raw)).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|unauthorized())?.json::<Value>().await.map_err(|_|unauthorized())?;
  if verification["verification_status"]!="SUCCESS"{return Err(unauthorized())}
  let kind=event["event_type"].as_str().unwrap_or("");
  if !["PAYMENT.SALE.COMPLETED","BILLING.SUBSCRIPTION.ACTIVATED","BILLING.SUBSCRIPTION.CANCELLED","BILLING.SUBSCRIPTION.SUSPENDED","BILLING.SUBSCRIPTION.EXPIRED"].contains(&kind){return Ok(Json(json!({"ok":true})))}
@@ -695,8 +708,8 @@ async fn admin_providers(p:&Platform,state:&AppState,h:&HeaderMap)->Result<Json<
    else{e.failed+=1}
   }
  }
- let k=state.kado.lock().await;let e=health.entry("kado".into()).or_default();if k.ready{e.ok+=1}else if k.configured&&!k.busy{e.failed+=1}else{e.pending+=1}drop(k);
- let f=state.freepi.lock().await;let e=health.entry("freepi".into()).or_default();if f.ready{e.ok+=1}else if f.configured&&!f.busy{e.failed+=1}else{e.pending+=1}drop(f);
+ let k=state.kado.lock().await;let e=health.entry("kado".into()).or_default();if k.ready{e.ok+=1}else if k.configured&&k.slot.available_permits()>0{e.failed+=1}else{e.pending+=1}drop(k);
+ let f=state.freepi.lock().await;let e=health.entry("freepi".into()).or_default();if f.ready{e.ok+=1}else if f.configured&&f.slot.available_permits()>0{e.failed+=1}else{e.pending+=1}drop(f);
  let v=state.venice.lock().await;let e=health.entry("venice".into()).or_default();if v.status=="ok"{e.ok+=1}else if v.status=="unavailable"||v.status=="error"{e.failed+=1}else{e.pending+=1}drop(v);
  let u=state.puter.lock().await;let e=health.entry("puter".into()).or_default();if u.ready{e.ok+=1}else{e.pending+=1}drop(u);
  let mut rows:Vec<_>=health.into_iter().map(|(name,v)|json!({"name":name,"state":health_mark(v.ok,v.failed,v.pending),"ok":v.ok,"failed":v.failed,"pending":v.pending,"checked_at":v.checked_at})).collect();
@@ -761,7 +774,8 @@ async fn admin_endpoint(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<E
  sqlx::query("INSERT INTO vertice_v2.endpoint_settings VALUES($1,$2,$3) ON CONFLICT(endpoint) DO UPDATE SET enabled=EXCLUDED.enabled,cost=EXCLUDED.cost").bind(b.path).bind(b.enabled).bind(b.cost).execute(&p.db).await.map_err(db_err)?;
  Ok(Json(json!({"ok":true})))
 }
-fn val<'a>(data:&'a Value,key:&str)->Result<&'a str>{data[key].as_str().filter(|s|s.len()<=400_000).ok_or_else(||bad("Missing or invalid string parameter."))}
+fn val<'a>(data:&'a Value,key:&str)->Result<&'a str>{val_max(data,key,400_000)}
+fn val_max<'a>(data:&'a Value,key:&str,max:usize)->Result<&'a str>{data[key].as_str().filter(|s|s.len()<=max).ok_or_else(||bad("Missing or invalid string parameter."))}
 fn xml_escape(s:&str)->String{s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;").replace('\'',"&apos;")}
 async fn quotum(State(p):State<Arc<Platform>>,req:Request)->Result<Response>{
  let path=req.uri().path().strip_prefix("/v1/quotum/").ok_or_else(||bad("Invalid path"))?.to_string();
@@ -776,6 +790,8 @@ async fn quotum(State(p):State<Arc<Platform>>,req:Request)->Result<Response>{
   if let Some(m)=data.get("model").and_then(Value::as_str){if let Some(raw)=m.strip_prefix("quotum/"){data["model"]=json!(raw);}}
   p.http.post(url).json(&data)
  };
+ // Images, video and music routinely exceed the 25 s default; stay under the 180 s gate.
+ if path!="models"{upstream=upstream.timeout(Duration::from_secs(170));}
  upstream=upstream.bearer_auth(key);
  let response=upstream.send().await.map_err(|_|err(502,"provider_error","Quotum unavailable"))?;
  let status=response.status();let ct=response.headers().get(header::CONTENT_TYPE).cloned();
@@ -784,7 +800,7 @@ async fn quotum(State(p):State<Arc<Platform>>,req:Request)->Result<Response>{
 }
 async fn general(State(p):State<Arc<Platform>>,req:Request)->Result<Json<Value>>{
  let path=req.uri().path().to_owned();let data=if req.method()==axum::http::Method::GET {let pairs:HashMap<String,String>=url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).into_owned().collect();json!(pairs)}else{let b=axum::body::to_bytes(req.into_body(),if path=="/v1/audio/transcriptions"||path.starts_with("/v1/tools/")||path.starts_with("/v1/media/"){12*1024*1024}else{1024*1024}).await.map_err(|_|bad("Body too large."))?;serde_json::from_slice(&b).map_err(|_|bad("Invalid JSON"))?};
- let e=endpoints().into_iter().find(|e|e.path==path).ok_or_else(||err(404,"not_found","Endpoint not found"))?;
+ let e=endpoints().iter().find(|e|e.path==path).ok_or_else(||err(404,"not_found","Endpoint not found"))?;
  if path=="/v2/images/generations" {return media_public::image_v2(&p,&data).await.map(Json)}
  if tools_public::enabled(&path)&&e.category!="download"{return tools_public::run(&p,&path,&data).await.map(Json)}
  if let Some(provider)=e.provider{
@@ -851,7 +867,7 @@ async fn general(State(p):State<Arc<Platform>>,req:Request)->Result<Json<Value>>
  "/v1/canvas/banner"|"/v1/canvas/quote"|"/v1/canvas/welcome"|"/v1/canvas/profile"|"/v1/canvas/thumbnail"|"/v1/canvas/meme"|"/v1/canvas/rankcard"=>{let s=val(&data,"text")?;if s.chars().count()>48{return Err(bad("Maximum 48 characters"))}json!({"svg":format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630"><rect width="1200" height="630" fill="#101010"/><rect x="40" y="40" width="1120" height="550" rx="12" stroke="#555" fill="none"/><text x="600" y="320" fill="white" text-anchor="middle" font-family="sans-serif" font-size="40">{}</text></svg>"##,xml_escape(s))})},
  "/v1/alight-motion/validate"|"/v1/alight-motion/metadata"=>{let xml=val(&data,"xml")?;let doc=roxmltree::Document::parse(xml).map_err(|_|bad("Invalid exported XML; encrypted or proprietary format not supported"))?;let root=doc.root_element();json!({"valid_xml":true,"root":root.tag_name().name(),"element_count":doc.descendants().filter(|n|n.is_element()).count(),"attributes":root.attributes().map(|a|(a.name(),a.value())).collect::<HashMap<_,_>>()})},
  "/v1/search/github"=>{let q=val(&data,"q")?;if q.trim().is_empty()||q.len()>200{return Err(bad("Invalid query"))}let r=p.http.get("https://api.github.com/search/repositories").query(&[("q",q),("per_page","10")]).header("User-Agent","Vertice-API/2.0").send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|err(502,"provider_error","GitHub unavailable"))?.json::<Value>().await.map_err(|_|unavailable())?;json!({"items":r["items"].as_array().map(|a|a.iter().map(|x|json!({"name":x["full_name"],"url":x["html_url"],"description":x["description"],"stars":x["stargazers_count"]})).collect::<Vec<_>>()).unwrap_or_default()})},
- "/v1/media/audio/info"=>{let b=STANDARD.decode(val(&data,"base64")?).map_err(|_|bad("Invalid base64"))?;if b.len()<12||&b[..4]!=b"RIFF"||&b[8..12]!=b"WAVE"{return Err(bad("Expected WAV file"))}let mut pos=12;let mut format=None;let mut size=None;while pos+8<=b.len(){let n=u32::from_le_bytes(b[pos+4..pos+8].try_into().unwrap()) as usize;let start=pos+8;if n>b.len()-start{return Err(bad("Invalid WAV chunk"))}if &b[pos..pos+4]==b"fmt "&&n>=16{format=Some((u16::from_le_bytes(b[start+2..start+4].try_into().unwrap()),u32::from_le_bytes(b[start+4..start+8].try_into().unwrap()),u32::from_le_bytes(b[start+8..start+12].try_into().unwrap())))}if &b[pos..pos+4]==b"data"{size=Some(n)}pos=start+n+(n%2);}let (channels,rate,byte_rate)=format.ok_or_else(||bad("Missing format"))?;let size=size.ok_or_else(||bad("Missing audio data"))?;if byte_rate==0||channels==0||rate==0{return Err(bad("Invalid WAV format"))}json!({"channels":channels,"sample_rate":rate,"duration_seconds":size as f64/byte_rate as f64,"bytes":b.len()})},
+ "/v1/media/audio/info"=>{let b=STANDARD.decode(val_max(&data,"base64",12*1024*1024)?).map_err(|_|bad("Invalid base64"))?;if b.len()<12||&b[..4]!=b"RIFF"||&b[8..12]!=b"WAVE"{return Err(bad("Expected WAV file"))}let mut pos=12;let mut format=None;let mut size=None;while pos+8<=b.len(){let n=u32::from_le_bytes(b[pos+4..pos+8].try_into().unwrap()) as usize;let start=pos+8;if n>b.len()-start{return Err(bad("Invalid WAV chunk"))}if &b[pos..pos+4]==b"fmt "&&n>=16{format=Some((u16::from_le_bytes(b[start+2..start+4].try_into().unwrap()),u32::from_le_bytes(b[start+4..start+8].try_into().unwrap()),u32::from_le_bytes(b[start+8..start+12].try_into().unwrap())))}if &b[pos..pos+4]==b"data"{size=Some(n)}pos=start+n+(n%2);}let (channels,rate,byte_rate)=format.ok_or_else(||bad("Missing format"))?;let size=size.ok_or_else(||bad("Missing audio data"))?;if byte_rate==0||channels==0||rate==0{return Err(bad("Invalid WAV format"))}json!({"channels":channels,"sample_rate":rate,"duration_seconds":size as f64/byte_rate as f64,"bytes":b.len()})},
  "/v1/canvas/gradient"=>{let a=val(&data,"first")?;let b=val(&data,"second")?;let valid=|s:&str|s.len()==7&&s.starts_with('#')&&s[1..].chars().all(|c|c.is_ascii_hexdigit());if !valid(a)||!valid(b){return Err(bad("Use #RRGGBB colors"))}json!({"svg":format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630"><defs><linearGradient id="g"><stop offset="0" stop-color="{a}"/><stop offset="1" stop-color="{b}"/></linearGradient></defs><rect width="100%" height="100%" fill="url(#g)"/></svg>"##)})},
  "/v1/dev/github/repository"=>{let owner=val(&data,"owner")?;let repo=val(&data,"repo")?;let valid=|v:&str|!v.is_empty()&&v.len()<=100&&v.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'_'|'.'));if !valid(owner)||!valid(repo)||matches!(owner,"."|"..")||matches!(repo,"."|".."){return Err(bad("Invalid repository name"))}let r=p.http.get(format!("https://api.github.com/repos/{owner}/{repo}")).header("User-Agent","Vertice-API/2.0").send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|err(502,"provider_error","Repository unavailable"))?.json::<Value>().await.map_err(|_|unavailable())?;json!({"name":r["full_name"],"url":r["html_url"],"description":r["description"],"stars":r["stargazers_count"],"language":r["language"],"license":r["license"]["spdx_id"]})},
  "/v1/dev/npm/package"=>{let name=val(&data,"name")?;if name.is_empty()||name.len()>214||!name.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'@'|'/'|'-'|'_'|'.'))||name.contains(".."){return Err(bad("Invalid package name"))}let encoded:String=url::form_urlencoded::byte_serialize(name.as_bytes()).collect();let r=p.http.get(format!("https://registry.npmjs.org/{encoded}/latest")).send().await.map_err(|_|unavailable())?.error_for_status().map_err(|_|err(502,"provider_error","Package unavailable"))?.json::<Value>().await.map_err(|_|unavailable())?;json!({"name":r["name"],"version":r["version"],"description":r["description"],"license":r["license"],"homepage":r["homepage"]})},
@@ -881,7 +897,7 @@ async fn private_admin_cache(req:Request,next:Next)->Response{
 }
 pub fn router(p:Arc<Platform>)->Router<Arc<AppState>>{
  let mut generic=Router::new();
- for e in endpoints().into_iter().filter(|e|!["/v1/models","/v1/chat/completions","/v1/audio/speech","/v1/audio/transcriptions"].contains(&e.path)){generic=if e.path.starts_with("/v1/quotum/"){if e.method=="GET"{generic.route(e.path,get(quotum))}else{generic.route(e.path,post(quotum))}}else if e.method=="GET"{generic.route(e.path,get(general))}else{generic.route(e.path,post(general))};}
+ for e in endpoints().iter().filter(|e|!["/v1/models","/v1/chat/completions","/v1/audio/speech","/v1/audio/transcriptions"].contains(&e.path)){generic=if e.path.starts_with("/v1/quotum/"){if e.method=="GET"{generic.route(e.path,get(quotum))}else{generic.route(e.path,post(quotum))}}else if e.method=="GET"{generic.route(e.path,get(general))}else{generic.route(e.path,post(general))};}
  let api=Router::<Arc<AppState>>::new().route("/v1/models",get(super::models_endpoint)).route("/v1/chat/completions",post(super::chat_completions_endpoint)).merge(Router::new().route("/v1/audio/speech",post(media_public::speech)).route("/v1/audio/transcriptions",post(media_public::transcription).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024))).with_state::<Arc<AppState>>(p.clone())).merge(generic.with_state::<Arc<AppState>>(p.clone())).route_layer(middleware::from_fn_with_state(p.clone(),gate));
  let admin_platform=p.clone();
  let test_get=p.clone();
@@ -902,7 +918,7 @@ mod tests {
   assert_eq!(health_mark(2,0,0),"ok");assert_eq!(health_mark(0,2,0),"offline");
   assert_eq!(health_mark(1,1,0),"degraded");assert_eq!(health_mark(0,0,1),"degraded");
  }
- #[test] fn registry_is_unique(){let es=endpoints();let mut paths=std::collections::HashSet::new();for e in es{assert!(paths.insert((e.method,e.path)));assert!(CATEGORIES.contains(&e.category));assert!(e.cost>=0);}assert!(CATEGORIES.iter().all(|c|endpoints().iter().any(|e|e.category==*c)));}
+ #[test] fn registry_is_unique(){let mut paths=std::collections::HashSet::new();for e in endpoints(){assert!(paths.insert((e.method,e.path)));assert!(CATEGORIES.contains(&e.category));assert!(e.cost>=0);}assert!(CATEGORIES.iter().all(|c|endpoints().iter().any(|e|e.category==*c)));}
  #[test] fn gmail_mime_is_safe(){
   use base64::engine::general_purpose::URL_SAFE_NO_PAD;
   use base64::Engine;
@@ -912,6 +928,10 @@ mod tests {
   assert!(mime.contains("SG9sYSBtdW5kbw=="));
   assert!(gmail_message("sender@gmail.com","x@example.com\r\nBcc: bad@example.com","test","body").is_err());
   assert!(gmail_message("sender@gmail.com","x@example.com","test\r\nBcc: bad","body").is_err());
+ }
+ #[test] fn webhook_event_is_forwarded_verbatim(){
+  let raw="{ \"z\": 2.00,\n \"a\": \"\\u00e9\" }";let body=webhook_envelope(&json!({"webhook_id":"W"}),raw);
+  assert!(body.contains(raw));let v:Value=serde_json::from_str(&body).unwrap();assert_eq!(v["webhook_id"],"W");assert_eq!(v["webhook_event"]["a"],"é");
  }
  #[test] fn tokens_and_encoding(){assert_eq!(token().len(),64);assert_ne!(token(),token());assert_eq!(hash("abc"),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");assert_eq!(xml_escape("<&>"),"&lt;&amp;&gt;");}
 }

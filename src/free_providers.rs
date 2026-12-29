@@ -976,6 +976,8 @@ pub struct FreeCandidate {
     pub provider: Arc<FreeProvider>,
     pub model: String,
     pub catalog_model: String,
+    // Recently failed: prefer any other route first.
+    pub cooling: bool,
 }
 
 pub struct FreeRoute {
@@ -984,7 +986,7 @@ pub struct FreeRoute {
 }
 
 pub async fn free_model_route(providers: &[Arc<FreeProvider>], id: &str) -> Option<FreeRoute> {
-    let mut routes: Vec<(FreeCandidate, u64)> = Vec::new();
+    let mut routes: Vec<FreeCandidate> = Vec::new();
     let mut known: Option<(String, String)> = None;
     let now = now_ms();
 
@@ -995,29 +997,27 @@ pub async fn free_model_route(providers: &[Arc<FreeProvider>], id: &str) -> Opti
                 known = Some((p.id.clone(), model.clone()));
             }
             if is_verified_inner(&state, model) {
-                routes.push((
-                    FreeCandidate {
-                        provider: Arc::clone(p),
-                        model: upstream_id(&p.id, model),
-                        catalog_model: model.clone(),
-                    },
-                    res.retry_at.unwrap_or(0),
-                ));
+                routes.push(FreeCandidate {
+                    provider: Arc::clone(p),
+                    model: upstream_id(&p.id, model),
+                    catalog_model: model.clone(),
+                    cooling: res.retry_at.unwrap_or(0) > now,
+                });
             }
         }
     }
 
     let direct_match = routes
         .iter()
-        .find(|(c, _)| public_id(&c.provider.id, &c.catalog_model) == id)
-        .map(|(c, _)| (c.provider.id.clone(), c.catalog_model.clone()));
+        .find(|c| public_id(&c.provider.id, &c.catalog_model) == id)
+        .map(|c| (c.provider.id.clone(), c.catalog_model.clone()));
 
     let (pref_provider_id, pref_catalog_model) = direct_match.or(known)?;
     let identity = model_identity(&pref_provider_id, &pref_catalog_model);
 
-    let mut candidates: Vec<(FreeCandidate, bool, bool)> = routes
+    let mut candidates: Vec<FreeCandidate> = routes
         .into_iter()
-        .filter(|(c, _)| {
+        .filter(|c| {
             let is_direct = public_id(&c.provider.id, &c.catalog_model) == id;
             let same_prov = c.provider.id == pref_provider_id && c.catalog_model == pref_catalog_model;
             let alias = c.provider.id != pref_provider_id
@@ -1026,15 +1026,10 @@ pub async fn free_model_route(providers: &[Arc<FreeProvider>], id: &str) -> Opti
                 && model_identity(&c.provider.id, &c.catalog_model) == identity;
             same_prov || alias || is_direct
         })
-        .map(|(c, retry_at)| {
-            let cooling = retry_at > now;
-            let is_pref = c.provider.id == pref_provider_id;
-            (c, cooling, is_pref)
-        })
         .collect();
 
-    candidates.sort_by_key(|(_, cooling, is_pref)| (*cooling, !*is_pref));
-    let mut iter = candidates.into_iter().map(|(c, _, _)| c);
+    candidates.sort_by_key(|c| (c.cooling, c.provider.id != pref_provider_id));
+    let mut iter = candidates.into_iter();
     let primary = iter.next()?;
     Some(FreeRoute {
         primary,
