@@ -363,3 +363,16 @@ body.workspace-shell .sidebar{display:flex;position:sticky;top:0;height:100dvh;m
 .model-test-results>div{display:flex;justify-content:space-between;gap:12px;padding:9px 2px;border-bottom:1px solid var(--line);font-size:13px;overflow-wrap:anywhere}
 .model-test-results .test-ok{color:var(--green,#22a06b)}
 .model-test-results .test-failed{color:var(--muted)}
+
+/* Most used model per day, above each activity bar */
+.chart-track{height:250px;padding-top:70px;flex-direction:column;justify-content:flex-end;align-items:center}
+.chart-stack{margin:0 auto;flex:none}
+.chart-top-model{display:flex;flex-direction:column;align-items:center;gap:4px;width:100%;margin-bottom:6px;flex:none}
+.chart-top-model .model-logo{width:28px;height:28px;border-radius:8px}
+.chart-top-model .brand-image{width:18px;height:18px}
+.chart-top-model span:last-child{background:var(--panel);border-radius:3px;font-size:10px;line-height:1.15;text-align:center;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;max-width:100%}
+.top-model{display:flex;align-items:center;flex-wrap:wrap;gap:14px 24px;padding:16px;background:var(--soft);border:1px solid var(--line);border-radius:10px}
+.top-model-name{flex:1;min-width:150px}
+.top-model strong{display:block;font-size:20px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.usage-model{display:inline-flex;align-items:center;gap:9px}
+@media(max-width:600px){.chart-bars{gap:4px;padding-inline:0}.chart-top-model span:last-child{font-size:9px}.activity-panel{padding:16px}}

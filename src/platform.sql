@@ -62,6 +62,15 @@ CREATE TABLE IF NOT EXISTS vertice_v2.usage_daily (
  credits bigint NOT NULL DEFAULT 0, PRIMARY KEY(user_id,day)
 );
 
+-- Per-model daily totals of successful requests. Token counts come from the provider;
+-- estimated marks days where at least one response did not report them.
+CREATE TABLE IF NOT EXISTS vertice_v2.usage_models (
+ user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
+ day bigint NOT NULL, model text NOT NULL, requests bigint NOT NULL DEFAULT 0,
+ input_tokens bigint NOT NULL DEFAULT 0, output_tokens bigint NOT NULL DEFAULT 0,
+ estimated boolean NOT NULL DEFAULT false, PRIMARY KEY(user_id,day,model)
+);
+
 CREATE TABLE IF NOT EXISTS vertice_v2.owner_activations (
  user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
  email text NOT NULL, code_hash text PRIMARY KEY, activated_at bigint NOT NULL

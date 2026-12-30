@@ -425,6 +425,10 @@ pub struct SseObserver {
     pub complete: bool,
     pub failed: bool,
     pub first_text: bool,
+    /// Last `usage` object reported by the provider, if any.
+    pub usage: Option<serde_json::Value>,
+    /// Generated characters, used to estimate tokens when usage is missing.
+    pub output_chars: usize,
 }
 
 impl SseObserver {
@@ -434,6 +438,8 @@ impl SseObserver {
             complete: false,
             failed: false,
             first_text: false,
+            usage: None,
+            output_chars: 0,
         }
     }
 
@@ -480,9 +486,20 @@ impl SseObserver {
             if value.get("error").is_some_and(|v| !v.is_null()) {
                 self.failed = true;
             }
+            // Usage usually arrives in a final event whose choices are empty.
+            if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
+                self.usage = Some(usage.clone());
+            }
             let Some(choices) = value.get("choices").and_then(|c| c.as_array()) else {
                 return;
             };
+            for delta in choices.iter().filter_map(|c| c.get("delta")) {
+                for field in ["content", "reasoning_content", "reasoning"] {
+                    if let Some(text) = delta.get(field).and_then(|t| t.as_str()) {
+                        self.output_chars += text.chars().count();
+                    }
+                }
+            }
             if !self.first_text
                 && choices.iter().any(|c| {
                     c.get("delta")

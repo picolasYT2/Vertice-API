@@ -48,7 +48,7 @@ impl Platform {
   let worker=p.clone(); tokio::spawn(async move {loop{
    tokio::time::sleep(Duration::from_secs(60)).await;
    if let Ok(rows)=sqlx::query("SELECT id FROM vertice_v2.reservations WHERE expires_at < $1 LIMIT 100").bind(now()).fetch_all(&worker.db).await {
-    for r in rows {let _=settle(&worker,&r.get::<String,_>("id"),false,503,None).await;}
+    for r in rows {let _=settle(&worker,&r.get::<String,_>("id"),false,503,None,None).await;}
    }
    let _=sqlx::query("DELETE FROM vertice_v2.sessions WHERE expires_at < $1").bind(now()).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.email_tokens WHERE expires_at < $1").bind(now()).execute(&worker.db).await;
@@ -56,6 +56,7 @@ impl Platform {
    if mail_configured(&worker).await{let _=deliver_outbox(&worker).await;}
    let _=sqlx::query("DELETE FROM vertice_v2.login_attempts WHERE reset_at < $1").bind(now()).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.usage_daily WHERE day < $1").bind(now()-30*DAY).execute(&worker.db).await;
+   let _=sqlx::query("DELETE FROM vertice_v2.usage_models WHERE day < $1").bind(now()-30*DAY).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.account_access WHERE last_seen < $1").bind(now()-30*DAY).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.errors WHERE occurred_at < $1").bind(now()-30*DAY).execute(&worker.db).await;
   }});
@@ -167,9 +168,53 @@ async fn usage(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
  let day=now()/DAY*DAY;let from=day-6*DAY;
  let rows=sqlx::query("SELECT day,ok,failed,credits,latency_sum_ms,latency_samples FROM vertice_v2.usage_daily WHERE user_id=$1 AND day >= $2 ORDER BY day").bind(&uid).bind(from).fetch_all(&p.db).await.map_err(db_err)?;
  let started:Option<i64>=sqlx::query_scalar("SELECT MIN(day) FROM vertice_v2.usage_daily WHERE user_id=$1").bind(&uid).fetch_one(&p.db).await.map_err(db_err)?;
+ let used=sqlx::query("SELECT day,model,requests,input_tokens,output_tokens,estimated FROM vertice_v2.usage_models WHERE user_id=$1 AND day >= $2 ORDER BY requests DESC,input_tokens+output_tokens DESC,model").bind(&uid).bind(from).fetch_all(&p.db).await.map_err(db_err)?;
+ let mut totals:HashMap<String,(i64,i64,i64,bool)>=HashMap::new();
+ for r in &used{let t=totals.entry(r.get("model")).or_default();t.0+=r.get::<i64,_>("requests");t.1+=r.get::<i64,_>("input_tokens");t.2+=r.get::<i64,_>("output_tokens");t.3|=r.get::<bool,_>("estimated");}
+ let mut totals:Vec<_>=totals.into_iter().collect();
+ totals.sort_by(|(an,a),(bn,b)|b.0.cmp(&a.0).then((b.1+b.2).cmp(&(a.1+a.2))).then(an.cmp(bn)));
+ let models:Vec<_>=totals.into_iter().map(|(model,(requests,input,output,estimated))|model_json(&model,requests,input,output,estimated)).collect();
  let history:Vec<_>=(0..7).map(|i|{let d=from+i*DAY;let r=rows.iter().find(|r|r.get::<i64,_>("day")==d);
- json!({"day":d,"ok":r.map(|r|r.get::<i64,_>("ok")).unwrap_or(0),"failed":r.map(|r|r.get::<i64,_>("failed")).unwrap_or(0),"credits":r.map(|r|r.get::<i64,_>("credits")).unwrap_or(0),"latency_sum_ms":r.map(|r|r.get::<i64,_>("latency_sum_ms")).unwrap_or(0),"latency_samples":r.map(|r|r.get::<i64,_>("latency_samples")).unwrap_or(0)})}).collect();
- Ok(Json(json!({"days":history,"first_recorded":started})))
+ json!({"day":d,"ok":r.map(|r|r.get::<i64,_>("ok")).unwrap_or(0),"failed":r.map(|r|r.get::<i64,_>("failed")).unwrap_or(0),"credits":r.map(|r|r.get::<i64,_>("credits")).unwrap_or(0),"latency_sum_ms":r.map(|r|r.get::<i64,_>("latency_sum_ms")).unwrap_or(0),"latency_samples":r.map(|r|r.get::<i64,_>("latency_samples")).unwrap_or(0),
+ // Rows are sorted by requests, so the first one of each day is its most used model.
+ "top_model":used.iter().find(|r|r.get::<i64,_>("day")==d).map(|r|model_json(&r.get::<String,_>("model"),r.get("requests"),r.get("input_tokens"),r.get("output_tokens"),r.get("estimated")))})}).collect();
+ Ok(Json(json!({"days":history,"models":models,"first_recorded":started})))
+}
+fn model_json(model:&str,requests:i64,input:i64,output:i64,estimated:bool)->Value{
+ json!({"model":model,"requests":requests,"input_tokens":input,"output_tokens":output,"tokens":input+output,"estimated":estimated})
+}
+
+// Model and token totals of one successful request. Message contents are only measured, never stored.
+struct ModelUse{model:String,input:i64,output:i64,estimated:bool}
+impl ModelUse{
+ fn from_request(path:&str,body:&[u8])->Option<Self>{
+  let data:Value=serde_json::from_slice(body).ok()?;
+  let model=super::canonical_model(data["model"].as_str()?.trim());
+  if model.is_empty()||model.len()>200||model.contains('\0'){return None}
+  // Quotum media models are not billed by text tokens, so nothing is estimated for them.
+  let text=!path.starts_with("/v1/quotum/");
+  let chars=if text{text_chars(&data["messages"])+text_chars(&data["input"])+text_chars(&data["instructions"])}else{0};
+  Some(Self{model,input:estimate_tokens(chars),output:0,estimated:text})
+ }
+ fn measure(&mut self,usage:Option<&Value>,output_chars:usize){
+  if let Some((input,output))=usage.and_then(reported_tokens){self.input=input;self.output=output;self.estimated=false;}
+  else if self.estimated{self.output=estimate_tokens(output_chars);}
+ }
+}
+fn tracks_model(path:&str)->bool{["/v1/chat/completions","/v1/responses","/v1/embeddings"].contains(&path)||path.starts_with("/v1/quotum/")}
+// Approximation used only when a provider omits usage: about four characters per token.
+fn estimate_tokens(chars:usize)->i64{chars.div_ceil(4) as i64}
+fn text_chars(v:&Value)->usize{match v{
+ Value::String(s)=>s.chars().count(),
+ Value::Array(a)=>a.iter().map(text_chars).sum(),
+ Value::Object(o)=>["content","text","reasoning_content","reasoning"].iter().filter_map(|k|o.get(*k)).map(text_chars).sum(),
+ _=>0}}
+fn reported_tokens(usage:&Value)->Option<(i64,i64)>{
+ let read=|names:[&str;2]|names.iter().find_map(|k|usage[*k].as_i64()).unwrap_or(0).clamp(0,100_000_000);
+ let input=read(["prompt_tokens","input_tokens"]);let output=read(["completion_tokens","output_tokens"]);
+ // Some providers count reasoning only in the total.
+ let output=output.max(read(["total_tokens","total_tokens"])-input);
+ (input+output>0).then_some((input,output))
 }
 
 // Holiday rewards use fixed UTC-3 dates and an atomic per-account claim.
@@ -324,7 +369,7 @@ async fn reserve(p:&Platform,uid:&str,e:&Endpoint)->Result<String>{
  sqlx::query("UPDATE vertice_v2.users SET daily=daily-$2,bank=bank-$3 WHERE id=$1").bind(uid).bind(daily).bind(bank).execute(&mut *tx).await.map_err(db_err)?;
  let rid=id();sqlx::query("INSERT INTO vertice_v2.reservations VALUES($1,$2,$3,$4,$5,$6,$7,$8)").bind(&rid).bind(uid).bind(e.path).bind(b.cycle).bind(daily).bind(bank).bind(json!(bonuses)).bind(now()+15*60).execute(&mut *tx).await.map_err(db_err)?;tx.commit().await.map_err(db_err)?;Ok(rid)
 }
-async fn settle(p:&Platform,rid:&str,success:bool,status:u16,elapsed_ms:Option<i64>)->Result<()>{
+async fn settle(p:&Platform,rid:&str,success:bool,status:u16,elapsed_ms:Option<i64>,model:Option<&ModelUse>)->Result<()>{
  let mut tx=p.db.begin().await.map_err(db_err)?;
  // Lock user first in every balance transaction; reservation creation and settlement share ordering.
  let uid:Option<String>=sqlx::query_scalar("SELECT user_id FROM vertice_v2.reservations WHERE id=$1").bind(rid).fetch_optional(&mut *tx).await.map_err(db_err)?;
@@ -350,6 +395,8 @@ async fn settle(p:&Platform,rid:&str,success:bool,status:u16,elapsed_ms:Option<i
  let credits=if success{day+bank+bonus_spent.iter().map(|b|b.amount).sum::<i64>()}else{0};
  let measured=elapsed_ms.filter(|_|success);
  sqlx::query("INSERT INTO vertice_v2.usage_daily(user_id,day,ok,failed,credits,latency_sum_ms,latency_samples) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_id,day) DO UPDATE SET ok=vertice_v2.usage_daily.ok+EXCLUDED.ok,failed=vertice_v2.usage_daily.failed+EXCLUDED.failed,credits=vertice_v2.usage_daily.credits+EXCLUDED.credits,latency_sum_ms=vertice_v2.usage_daily.latency_sum_ms+EXCLUDED.latency_sum_ms,latency_samples=vertice_v2.usage_daily.latency_samples+EXCLUDED.latency_samples").bind(&uid).bind(now()/DAY*DAY).bind(if success{1i64}else{0}).bind(if success{0i64}else{1}).bind(credits).bind(measured.unwrap_or(0)).bind(if measured.is_some(){1i64}else{0}).execute(&mut *tx).await.map_err(db_err)?;
+ if let Some(m)=model.filter(|_|success){
+ sqlx::query("INSERT INTO vertice_v2.usage_models(user_id,day,model,requests,input_tokens,output_tokens,estimated) VALUES($1,$2,$3,1,$4,$5,$6) ON CONFLICT(user_id,day,model) DO UPDATE SET requests=vertice_v2.usage_models.requests+1,input_tokens=vertice_v2.usage_models.input_tokens+EXCLUDED.input_tokens,output_tokens=vertice_v2.usage_models.output_tokens+EXCLUDED.output_tokens,estimated=vertice_v2.usage_models.estimated OR EXCLUDED.estimated").bind(&uid).bind(now()/DAY*DAY).bind(&m.model).bind(m.input).bind(m.output).bind(m.estimated).execute(&mut *tx).await.map_err(db_err)?;}
  if success||status>=500 {sqlx::query("INSERT INTO vertice_v2.endpoint_stats VALUES($1,$2,$3,$4,$5) ON CONFLICT(endpoint) DO UPDATE SET ok=vertice_v2.endpoint_stats.ok+EXCLUDED.ok,failed=vertice_v2.endpoint_stats.failed+EXCLUDED.failed,last_status=EXCLUDED.last_status,last_at=EXCLUDED.last_at")
  .bind(endpoint).bind(if success{1i64}else{0}).bind(if success{0i64}else{1}).bind(status as i32).bind(now()).execute(&mut *tx).await.map_err(db_err)?;}
  tx.commit().await.map_err(db_err)?;Ok(())
@@ -366,17 +413,36 @@ async fn gate(State(p):State<Arc<Platform>>,req:Request,next:Next)->Response{
  }
  let uid:String=r.get("user_id");
  let permit=tokio::time::timeout(Duration::from_secs(25),p.queue.clone().acquire_owned()).await.map_err(|_|err(503,"queue_busy","Processing queue is busy; retry later."))?.map_err(|_|unavailable())?;
+ let (req,mut used)=if e.method=="POST"&&tracks_model(e.path){
+ let limit=if e.path.starts_with("/v1/quotum/"){12*1024*1024}else{1024*1024+1024};
+ let (parts,body)=req.into_parts();
+ let bytes=tokio::time::timeout(Duration::from_secs(180),axum::body::to_bytes(body,limit)).await.map_err(|_|err(408,"timeout","Request timed out."))?.map_err(|_|err(413,"request_too_large","Request body is too large."))?;
+ let used=ModelUse::from_request(e.path,&bytes);(Request::from_parts(parts,Body::from(bytes)),used)
+ }else{(req,None)};
  let rid=reserve(&p,&uid,&e).await?;
  let started=std::time::Instant::now();
- let mut response=match tokio::time::timeout(Duration::from_secs(180),next.run(req)).await{Ok(r)=>r,Err(_)=>{settle(&p,&rid,false,504,None).await?;return Err(err(504,"timeout","Request timed out."))}};
+ let mut response=match tokio::time::timeout(Duration::from_secs(180),next.run(req)).await{Ok(r)=>r,Err(_)=>{settle(&p,&rid,false,504,None,None).await?;return Err(err(504,"timeout","Request timed out."))}};
  let status=response.status();let sse=response.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).is_some_and(|v|v.starts_with("text/event-stream"));
  if status.is_success()&&sse{
  let mut stream=std::mem::replace(response.body_mut(),Body::empty()).into_data_stream();let (tx,rx)=tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes,std::io::Error>>(16);
  tokio::spawn(async move {let _permit=permit;let mut observer=super::dashboard::SseObserver::new();let result=tokio::time::timeout(Duration::from_secs(180),async{
  while let Some(item)=stream.next().await{let chunk=item.map_err(|_|())?;observer.feed(&chunk,||{});tx.send(Ok(chunk)).await.map_err(|_|())?;}Ok::<(),()>(())
- }).await;observer.finish();let ok=matches!(result,Ok(Ok(())))&&observer.outcome()=="ok";let _=settle(&p,&rid,ok,if ok{200}else{502},Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64)).await;});
+ }).await;observer.finish();let ok=matches!(result,Ok(Ok(())))&&observer.outcome()=="ok";if let Some(u)=used.as_mut(){u.measure(observer.usage.as_ref(),observer.output_chars);}let _=settle(&p,&rid,ok,if ok{200}else{502},Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64),used.as_ref()).await;});
  *response.body_mut()=Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
- }else{settle(&p,&rid,status.is_success(),status.as_u16(),Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64)).await?;drop(permit);}
+ }else{
+ let elapsed=started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+ let is_json=response.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).is_some_and(|v|v.starts_with("application/json"));
+ // Only bodies already held in memory have an exact size; proxied streams pass through untouched.
+ let sized=axum::body::HttpBody::size_hint(response.body()).exact().is_some_and(|n|n<=8*1024*1024);
+ if let Some(u)=used.as_mut().filter(|_|status.is_success()&&is_json&&sized){
+ let bytes=axum::body::to_bytes(std::mem::replace(response.body_mut(),Body::empty()),8*1024*1024).await.map_err(|_|unavailable());
+ match bytes{
+ Ok(bytes)=>{let data:Value=serde_json::from_slice(&bytes).unwrap_or_default();
+ let chars=data["choices"].as_array().map(|c|c.iter().map(|c|text_chars(&c["message"])).sum()).unwrap_or(0)+text_chars(&data["output"]);
+ u.measure(data.get("usage"),chars);*response.body_mut()=Body::from(bytes);}
+ Err(e)=>{settle(&p,&rid,false,502,None,None).await?;return Err(e)}
+ }}
+ settle(&p,&rid,status.is_success(),status.as_u16(),Some(elapsed),used.as_ref()).await?;drop(permit);}
  Ok(response)
  }
  match run(p,req,next).await{Ok(r)=>r,Err(e)=>e.into_response()}
@@ -901,6 +967,21 @@ mod tests {
  #[test] fn provider_health_uses_observations(){
   assert_eq!(health_mark(2,0,0),"ok");assert_eq!(health_mark(0,2,0),"offline");
   assert_eq!(health_mark(1,1,0),"degraded");assert_eq!(health_mark(0,0,1),"degraded");
+ }
+ #[test] fn model_usage_prefers_reported_tokens(){
+  let body=json!({"model":"provider/GPT-6-Luna:free","messages":[{"role":"user","content":[{"type":"text","text":"12345678"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}).to_string();
+  let mut u=ModelUse::from_request("/v1/chat/completions",body.as_bytes()).unwrap();
+  assert_eq!((u.model.as_str(),u.input),("gpt-6-luna",2));
+  u.measure(None,9);assert_eq!((u.input,u.output,u.estimated),(2,3,true));
+  u.measure(Some(&json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":18})),9);
+  assert_eq!((u.input,u.output,u.estimated),(10,8,false));
+  assert!(ModelUse::from_request("/v1/chat/completions",b"{}").is_none());
+  assert!(reported_tokens(&json!({"prompt_tokens":0})).is_none());
+ }
+ #[test] fn stream_usage_is_read_from_final_event(){
+  let mut o=super::super::dashboard::SseObserver::new();
+  o.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"hola\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",||{});
+  assert_eq!(o.output_chars,4);assert_eq!(reported_tokens(o.usage.as_ref().unwrap()),Some((7,2)));
  }
  #[test] fn registry_is_unique(){let es=endpoints();let mut paths=std::collections::HashSet::new();for e in es{assert!(paths.insert((e.method,e.path)));assert!(CATEGORIES.contains(&e.category));assert!(e.cost>=0);}assert!(CATEGORIES.iter().all(|c|endpoints().iter().any(|e|e.category==*c)));}
  #[test] fn gmail_mime_is_safe(){
