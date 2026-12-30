@@ -220,17 +220,33 @@ fn reported_tokens(usage:&Value)->Option<(i64,i64)>{
 // Holiday rewards use fixed UTC-3 dates and an atomic per-account claim.
 const HOLIDAY_START:i64=1798254000; // 26 Dec 2026 00:00 Argentina
 const HOLIDAY_END:i64=1798858800; // 2 Jan 2027 00:00 Argentina
+const HOLIDAY_PREMIUM_DAYS:i64=3;
 async fn holiday(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<Value>>{
  let uid=user(&p,&h).await?; let claims:Vec<i64>=sqlx::query_scalar("SELECT day FROM vertice_v2.holiday_claims WHERE user_id=$1").bind(uid).fetch_all(&p.db).await.map_err(db_err)?;
  Ok(Json(json!({"now":now(),"start":HOLIDAY_START,"end":HOLIDAY_END,"claims":claims})))
 }
 async fn holiday_claim(State(p):State<Arc<Platform>>,h:HeaderMap,Path(day):Path<i64>)->Result<Json<Value>>{
- let uid=user(&p,&h).await?; let t=now(); if !(1..=7).contains(&day)||t<HOLIDAY_START+(day-1)*DAY||t>=HOLIDAY_END{return Err(err(400,"unavailable","Reward is not available."))}
- let mut tx=p.db.begin().await.map_err(db_err)?;
- let inserted=sqlx::query("INSERT INTO vertice_v2.holiday_claims(user_id,day) VALUES($1,$2) ON CONFLICT DO NOTHING").bind(&uid).bind(day).execute(&mut *tx).await.map_err(db_err)?.rows_affected();
+ let uid=user(&p,&h).await?;Ok(Json(claim_holiday(&p.db,&uid,day,now()).await?))
+}
+async fn claim_holiday(db:&PgPool,uid:&str,day:i64,t:i64)->Result<Value>{
+ if !(1..=7).contains(&day)||t<HOLIDAY_START+(day-1)*DAY||t>=HOLIDAY_END{return Err(err(400,"unavailable","Reward is not available."))}
+ let mut tx=db.begin().await.map_err(db_err)?;
+ let inserted=sqlx::query("INSERT INTO vertice_v2.holiday_claims(user_id,day) VALUES($1,$2) ON CONFLICT DO NOTHING").bind(uid).bind(day).execute(&mut *tx).await.map_err(db_err)?.rows_affected();
  if inserted==0{return Err(err(409,"claimed","Reward already claimed."))}
- let reward=if day==7 {sqlx::query("UPDATE vertice_v2.users SET daily=CASE WHEN premium_until<=$2 THEN 10000 ELSE daily END,premium_until=GREATEST(premium_until,$2)+$3 WHERE id=$1").bind(&uid).bind(t).bind(3*DAY).execute(&mut *tx).await.map_err(db_err)?;json!({"premium_days":3})}else{let amount=day*25;sqlx::query("INSERT INTO vertice_v2.bonus VALUES($1,$2,$3,$4,'holiday')").bind(id()).bind(&uid).bind(amount).bind(t+30*DAY).execute(&mut *tx).await.map_err(db_err)?;json!({"credits":amount})};
- tx.commit().await.map_err(db_err)?;Ok(Json(reward))
+ let reward=if day==7{let until=grant_premium(&mut tx,uid,HOLIDAY_PREMIUM_DAYS*DAY,t).await?;json!({"premium_days":HOLIDAY_PREMIUM_DAYS,"premium_until":until})}
+ else{let amount=day*25;sqlx::query("INSERT INTO vertice_v2.bonus VALUES($1,$2,$3,$4,'holiday')").bind(id()).bind(uid).bind(amount).bind(t+30*DAY).execute(&mut *tx).await.map_err(db_err)?;json!({"credits":amount})};
+ tx.commit().await.map_err(db_err)?;Ok(reward)
+}
+// Adds free time after the current expiry, or from now when Premium is inactive.
+// Balances and the credit cycle restart only when Premium was inactive.
+async fn grant_premium(tx:&mut Transaction<'_,Postgres>,uid:&str,seconds:i64,t:i64)->Result<i64>{
+ sqlx::query_scalar("UPDATE vertice_v2.users SET daily=CASE WHEN premium_until<=$2 THEN 10000 ELSE daily END,bank=CASE WHEN premium_until<=$2 THEN 0 ELSE bank END,cycle_at=CASE WHEN premium_until<=$2 AND cycle_at>0 THEN $2 ELSE cycle_at END,premium_until=GREATEST(premium_until,$2)+$3 WHERE id=$1 RETURNING premium_until").bind(uid).bind(t).bind(seconds).fetch_one(&mut **tx).await.map_err(db_err)
+}
+// Adds only the newly paid time, so free days already granted survive each renewal.
+// paid_until makes repeated events for one billing period add nothing; the one-month
+// floor keeps a gap between subscriptions from counting as paid time.
+async fn apply_payment(tx:&mut Transaction<'_,Postgres>,uid:&str,paid:i64,t:i64)->Result<()>{
+ sqlx::query("UPDATE vertice_v2.users SET daily=CASE WHEN premium_until<=$3 THEN 10000 ELSE daily END,bank=CASE WHEN premium_until<=$3 THEN 0 ELSE bank END,cycle_at=CASE WHEN premium_until<=$3 AND cycle_at>0 THEN $3 ELSE cycle_at END,premium_until=GREATEST($2,premium_until+GREATEST(0,$2-GREATEST(paid_until,extract(epoch FROM (to_timestamp($2) AT TIME ZONE 'UTC')-interval '1 month')::bigint))),paid_until=GREATEST(paid_until,$2) WHERE id=$1").bind(uid).bind(paid).bind(t).execute(&mut **tx).await.map_err(db_err)?;Ok(())
 }
 
 fn cookie(headers:&HeaderMap, key:&str)->Option<String>{
@@ -673,7 +689,7 @@ async fn paypal_webhook(State(p):State<Arc<Platform>>,h:HeaderMap,Json(event):Js
  if let Some(next)=details["billing_info"]["next_billing_time"].as_str(){
  let until:i64=sqlx::query_scalar("SELECT extract(epoch FROM ($1::text)::timestamptz)::bigint").bind(next).fetch_one(&mut *tx).await.map_err(db_err)?;
  if until>now()&&until<now()+35*DAY{
- sqlx::query("UPDATE vertice_v2.users SET daily=CASE WHEN premium_until<=$3 THEN 10000 ELSE daily END,bank=CASE WHEN premium_until<=$3 THEN 0 ELSE bank END,cycle_at=CASE WHEN premium_until<=$3 AND cycle_at>0 THEN $3 ELSE cycle_at END,premium_until=GREATEST(premium_until,$2) WHERE id=$1").bind(&uid).bind(until).bind(now()).execute(&mut *tx).await.map_err(db_err)?;
+ apply_payment(&mut tx,&uid,until,now()).await?;
  }
  }}
  tx.commit().await.map_err(db_err)?;Ok(Json(json!({"ok":true})))
@@ -801,7 +817,7 @@ async fn admin_action(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<Adm
   "credits"=>{let n=b.amount.filter(|n|(1..=100000).contains(n)).ok_or_else(||bad("Invalid credit amount"))?;
    sqlx::query("INSERT INTO vertice_v2.bonus(id,user_id,balance,expires_at,kind) VALUES($1,$2,$3,$4,'admin')").bind(id()).bind(&b.id).bind(n).bind(now()+30*DAY).execute(&mut *tx).await.map_err(db_err)?;},
   "premium"=>{let n=b.amount.filter(|n|(1..=365).contains(n)).ok_or_else(||bad("Invalid duration"))?;
-   sqlx::query("UPDATE vertice_v2.users SET daily=CASE WHEN premium_until<=$2 THEN 10000 ELSE daily END,bank=CASE WHEN premium_until<=$2 THEN 0 ELSE bank END,cycle_at=CASE WHEN premium_until<=$2 AND cycle_at>0 THEN $2 ELSE cycle_at END,premium_until=GREATEST(premium_until,$2)+$3 WHERE id=$1").bind(&b.id).bind(now()).bind(n*DAY).execute(&mut *tx).await.map_err(db_err)?;},
+   grant_premium(&mut tx,&b.id,n*DAY,now()).await?;},
   "revoke_sessions"=>{if actor==b.id{return Err(bad("Cannot revoke your current session"))}
    sqlx::query("DELETE FROM vertice_v2.sessions WHERE user_id=$1").bind(&b.id).execute(&mut *tx).await.map_err(db_err)?;},
   "notify"=>{let msg=b.message.as_deref().map(str::trim).filter(|s|!s.is_empty()&&s.len()<=500).ok_or_else(||bad("Invalid message"))?;
@@ -995,4 +1011,60 @@ mod tests {
   assert!(gmail_message("sender@gmail.com","x@example.com","test\r\nBcc: bad","body").is_err());
  }
  #[test] fn tokens_and_encoding(){assert_eq!(token().len(),64);assert_ne!(token(),token());assert_eq!(hash("abc"),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");assert_eq!(xml_escape("<&>"),"&lt;&amp;&gt;");}
+ // Needs a disposable PostgreSQL database; never point it at production.
+ async fn test_db()->PgPool{
+  let url=std::env::var("VERTICE_TEST_DATABASE_URL").expect("VERTICE_TEST_DATABASE_URL");
+  let db=PgPoolOptions::new().max_connections(10).connect(&url).await.unwrap();
+  let mut lock=db.begin().await.unwrap();
+  sqlx::query("SELECT pg_advisory_xact_lock(7)").execute(&mut *lock).await.unwrap();
+  sqlx::raw_sql(include_str!("platform.sql")).execute(&mut *lock).await.unwrap();lock.commit().await.unwrap();db
+ }
+ async fn test_user(db:&PgPool,premium:i64,paid:i64,daily:i64,bank:i64,cycle:i64)->String{
+  let uid=id();sqlx::query("INSERT INTO vertice_v2.users(id,email,name,premium_until,paid_until,daily,bank,cycle_at,created_at) VALUES($1,$1,'Test',$2,$3,$4,$5,$6,0)").bind(&uid).bind(premium).bind(paid).bind(daily).bind(bank).bind(cycle).execute(db).await.unwrap();uid
+ }
+ async fn state(db:&PgPool,uid:&str)->(i64,i64,i64,i64){
+  let r=sqlx::query("SELECT premium_until,daily,bank,cycle_at FROM vertice_v2.users WHERE id=$1").bind(uid).fetch_one(db).await.unwrap();
+  (r.get(0),r.get(1),r.get(2),r.get(3))
+ }
+ async fn pay(db:&PgPool,uid:&str,paid:i64,t:i64)->i64{
+  let mut tx=db.begin().await.unwrap();assert!(apply_payment(&mut tx,uid,paid,t).await.is_ok());tx.commit().await.unwrap();state(db,uid).await.0
+ }
+ const GIFT_DAY:i64=HOLIDAY_START+6*DAY+3600;
+ #[tokio::test] #[ignore="needs VERTICE_TEST_DATABASE_URL"] async fn holiday_extends_active_premium_once(){
+  let db=test_db().await;let t=GIFT_DAY;let paid=t+20*DAY;
+  let uid=test_user(&db,paid,paid,4321,777,t-100).await;
+  let claims=futures_util::future::join_all((0..20).map(|_|claim_holiday(&db,&uid,7,t))).await;
+  let won:Vec<_>=claims.iter().filter_map(|r|r.as_ref().ok()).collect();
+  assert_eq!(won.len(),1);assert_eq!(won[0]["premium_until"],paid+3*DAY);
+  assert!(claims.iter().filter_map(|r|r.as_ref().err()).all(|e|e.status==409));
+  assert_eq!(state(&db,&uid).await,(paid+3*DAY,4321,777,t-100));
+  // Credit gifts are single use too and leave Premium alone.
+  assert!(claim_holiday(&db,&uid,1,t).await.is_ok());assert!(claim_holiday(&db,&uid,1,t).await.is_err());
+  let credits:i64=sqlx::query_scalar("SELECT SUM(balance)::bigint FROM vertice_v2.bonus WHERE user_id=$1").bind(&uid).fetch_one(&db).await.unwrap();
+  assert_eq!((credits,state(&db,&uid).await.0),(25,paid+3*DAY));
+ }
+ #[tokio::test] #[ignore="needs VERTICE_TEST_DATABASE_URL"] async fn holiday_starts_inactive_premium_cleanly(){
+  let db=test_db().await;let t=GIFT_DAY;
+  let uid=test_user(&db,t-DAY,t-DAY,12,9000,t-5*DAY).await;
+  assert!(claim_holiday(&db,&uid,7,HOLIDAY_START+6*DAY-1).await.is_err());assert!(claim_holiday(&db,&uid,7,HOLIDAY_END).await.is_err());
+  assert!(claim_holiday(&db,&uid,7,t).await.is_ok());
+  assert_eq!(state(&db,&uid).await,(t+3*DAY,10000,0,t));
+ }
+ #[tokio::test] #[ignore="needs VERTICE_TEST_DATABASE_URL"] async fn renewals_keep_gifted_days(){
+  let db=test_db().await;
+  let at=|m:&str|{let m=m.to_string();let db=db.clone();async move{sqlx::query_scalar::<_,i64>("SELECT extract(epoch FROM ($1::text)::timestamptz)::bigint").bind(m).fetch_one(&db).await.unwrap()}};
+  let jan=at("2027-01-15T10:00:00Z").await;let feb=at("2027-02-15T10:00:00Z").await;let mar=at("2027-03-15T10:00:00Z").await;let jun=at("2027-06-15T10:00:00Z").await;
+  let uid=test_user(&db,jan,jan,10000,0,0).await;
+  assert!(claim_holiday(&db,&uid,7,GIFT_DAY).await.is_ok());
+  assert_eq!(pay(&db,&uid,feb,jan+300).await,feb+3*DAY);
+  assert_eq!(pay(&db,&uid,feb,jan+600).await,feb+3*DAY); // second event, same period
+  assert_eq!(pay(&db,&uid,mar,feb).await,mar+3*DAY);
+  assert_eq!(pay(&db,&uid,jun,jun-31*DAY).await,jun); // resubscribed after a gap
+  // Without gifts, billing dates stay exactly as PayPal reports them.
+  let plain=test_user(&db,0,0,300,0,0).await;
+  assert_eq!(pay(&db,&plain,feb,jan).await,feb);assert_eq!(pay(&db,&plain,feb,jan+60).await,feb);assert_eq!(pay(&db,&plain,mar,feb).await,mar);
+  // Gift first, then subscribe while it is still active.
+  let gift=test_user(&db,jan+2*DAY,0,10000,0,0).await;
+  assert_eq!(pay(&db,&gift,feb,jan).await,feb+2*DAY);
+ }
 }

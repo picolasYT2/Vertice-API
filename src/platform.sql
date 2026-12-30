@@ -99,3 +99,13 @@ CREATE TABLE IF NOT EXISTS vertice_v2.mail_credentials (
  id integer PRIMARY KEY CHECK (id=1), sender text NOT NULL,
  encrypted_refresh text NOT NULL, updated_at bigint NOT NULL
 );
+
+-- End of the last paid PayPal period, kept apart from premium_until so free days are
+-- added on top of renewals. The backfill runs only once, when the column is created.
+DO $$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='vertice_v2' AND table_name='users' AND column_name='paid_until') THEN
+  ALTER TABLE vertice_v2.users ADD COLUMN paid_until bigint NOT NULL DEFAULT 0;
+  UPDATE vertice_v2.users u SET paid_until=GREATEST(0,premium_until-CASE WHEN EXISTS(SELECT 1 FROM vertice_v2.holiday_claims c WHERE c.user_id=u.id AND c.day=7) THEN 259200 ELSE 0 END)
+  WHERE EXISTS(SELECT 1 FROM vertice_v2.paypal_subscriptions s WHERE s.user_id=u.id);
+ END IF;
+END $$;
