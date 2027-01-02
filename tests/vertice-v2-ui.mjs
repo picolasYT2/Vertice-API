@@ -18,8 +18,9 @@ try {
  await page.locator('input[name=password]').fill('browser-test-password');
  await page.locator('input[type=checkbox]').check();
  await page.locator('#auth button').click();
- await page.waitForURL('**/dashboard');
- await page.getByRole('heading',{name:'Hello, Browser test.'}).waitFor();
+ await page.waitForURL('**/dashboard/settings');
+ await page.goto(base+'/dashboard');
+ await page.getByRole('heading',{name:'Hello, Browser test'}).waitFor();
  await page.goto(base+'/dashboard/keys');
  await page.locator('input[name=name]').fill('Browser key');
  await page.locator('#newkey button').click();
