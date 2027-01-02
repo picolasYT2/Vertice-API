@@ -63,6 +63,7 @@ const RYNA_MODELS: &[&str] = &[
 ];
 
 const SOURCES: &[(&str, &str, &str)] = &[
+    ("fastrouter", "https://api.fastrouter.ai/api/v1/", "FASTROUTER_API_KEY"),
     ("zen", "https://opencode.ai/inference/openai/v1/", "ZEN_API_KEY"),
     ("meganova", "https://api.meganova.ai/v1/", "MEGANOVA_API_KEY"),
     ("beizhi", "https://beizhi.dedyn.io/v1/", "BEIZHI_API_KEY"),
@@ -185,6 +186,21 @@ fn is_free(source: &str, entry: &Value) -> bool {
         return is_zero_val(entry.get("input_price"))
             && is_zero_val(entry.get("output_price"))
             && !contains_ci_any(id, &["embed", "rerank", "audio", "image", "speech"]);
+    }
+    if source == "fastrouter" {
+        let out_text = entry.pointer("/architecture/output_modalities")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("text")));
+        let no_extra_charge = entry.get("pricing").and_then(Value::as_object).is_some_and(|p| {
+            p.iter().filter(|(k, _)| k.as_str() != "priceToShow").all(|(_, v)| {
+                v.is_null() || v.as_str() == Some("") || is_zero_val(Some(v))
+                    || v.as_object().is_some_and(|o| o.is_empty())
+            })
+        });
+        return id.ends_with(":free") && out_text
+            && is_zero_val(entry.pointer("/pricing/prompt"))
+            && is_zero_val(entry.pointer("/pricing/completion"))
+            && no_extra_charge;
     }
     if source == "openrouter" {
         let out_text = entry
@@ -463,6 +479,16 @@ fn model_identity(provider_id: &str, model: &str) -> String {
 }
 
 fn same_model(provider_id: &str, id: &str, value: &str) -> bool {
+    if provider_id == "fastrouter" {
+        let requested = clean_id(id);
+        let served = clean_id(value);
+        if requested.rsplit('/').next() == Some(served.as_str())
+            || matches!((requested.as_str(), served.as_str()),
+                ("openai/gpt-oss-120b", "gpt-oss:120b") |
+                ("openai/gpt-oss-20b", "gpt-oss:20b")) {
+            return true;
+        }
+    }
     if provider_id == "ryna" {
         let lhs = value.replace('.', "-");
         let rhs = id.strip_prefix("ryna/").unwrap_or(id).replace('.', "-");
@@ -1104,5 +1130,22 @@ mod zen_tests {
         m["type"] = json!("decision");
         assert!(!is_free("zen", &m));
         assert_eq!(public_id("zen", "example-free"), "example-free");
+    }
+}
+
+#[cfg(test)]
+mod fastrouter_tests {
+    use super::is_free;
+    use serde_json::json;
+    #[test]
+    fn only_explicit_zero_cost_text_models_are_eligible() {
+        let mut m = json!({"id":"openai/gpt-oss-120b:free","architecture":{"output_modalities":["text"]},
+            "pricing":{"prompt":"0","completion":"0","request":"","input_cache_read":"0","batchPrice":{},"imageCost":null,"priceToShow":{}}});
+        assert!(is_free("fastrouter", &m));
+        m["pricing"]["request"] = json!("0.01");
+        assert!(!is_free("fastrouter", &m));
+        m["pricing"]["request"] = json!("0");
+        m["id"] = json!("fastrouter/auto");
+        assert!(!is_free("fastrouter", &m));
     }
 }
