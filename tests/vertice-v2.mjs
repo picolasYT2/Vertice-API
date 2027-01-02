@@ -24,4 +24,15 @@ assert.equal((await req('/account/keys','POST',{name:'Fourth',scopes:['ai']}))[0
 assert.equal((await req('/catalog/status'))[0],200);
 assert.equal((await req('/account/keys/'+key.id,'DELETE'))[0],200);
 assert.equal((await req('/v1/random/uuid','GET',undefined,key.key))[0],401);
+// Free Premium requests: validation, one pending at a time and owner-only review.
+const pixel='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const claim=(url,image_base64=pixel)=>req('/account/free-premium','POST',{url,image_base64});
+assert.equal((await claim('javascript:alert(1)'))[0],400);
+assert.equal((await claim('https://example.com/post/1',Buffer.from('<svg/>').toString('base64')))[0],400);
+assert.equal((await claim('https://example.com/post/1',Buffer.alloc(2100000).toString('base64')))[0],413);
+assert.equal((await claim('https://example.com/post/1?utm_source=x'))[0],200);
+assert.equal((await claim('https://example.com/post/2'))[0],409);
+assert.deepEqual((await req('/account/free-premium'))[1].map(x=>[x.url,x.status]),[['https://example.com/post/1','pending']]);
+assert.equal((await req('/account/admin/free-premium'))[0],403);
+assert.equal((await req('/account/admin/free-premium','POST',{id:'x',action:'approve',days:5}))[0],403);
 console.log('Vértice v2 integration checks passed');

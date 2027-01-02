@@ -2,6 +2,8 @@
 mod tools_public;
 #[path = "media_public.rs"]
 mod media_public;
+#[path = "promo.rs"]
+mod promo;
 use super::{ApiError, AppState};
 use axum::{body::Body, extract::{State, Path, Query, Request}, http::{header, HeaderMap, HeaderValue, StatusCode}, middleware::{self, Next}, response::{IntoResponse, Redirect, Response}, routing::{get, post, delete}, Json, Router};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier, password_hash::{PasswordHash, SaltString, rand_core::OsRng}};
@@ -58,6 +60,7 @@ impl Platform {
    let _=sqlx::query("DELETE FROM vertice_v2.usage_daily WHERE day < $1").bind(now()-30*DAY).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.usage_models WHERE day < $1").bind(now()-30*DAY).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.account_access WHERE last_seen < $1").bind(now()-30*DAY).execute(&worker.db).await;
+   let _=sqlx::query("UPDATE vertice_v2.promo_requests SET image=NULL WHERE image IS NOT NULL AND status<>'pending' AND reviewed_at < $1").bind(now()-30*DAY).execute(&worker.db).await;
    let _=sqlx::query("DELETE FROM vertice_v2.errors WHERE occurred_at < $1").bind(now()-30*DAY).execute(&worker.db).await;
   }});
   Ok(p)
@@ -791,6 +794,9 @@ async fn admin_insights(State(p):State<Arc<Platform>>,h:HeaderMap)->Result<Json<
 async fn admin_audit(tx:&mut Transaction<'_,Postgres>,actor:&str,target:&str,action:&str)->Result<()>{
  sqlx::query("INSERT INTO vertice_v2.admin_audit(actor,target,action,created_at) VALUES($1,$2,$3,$4)").bind(actor).bind(target).bind(action).bind(now()).execute(&mut **tx).await.map_err(db_err)?;Ok(())
 }
+async fn grant_premium(tx:&mut Transaction<'_,Postgres>,uid:&str,days:i64)->Result<()>{
+ sqlx::query("UPDATE vertice_v2.users SET daily=CASE WHEN premium_until<=$2 THEN 10000 ELSE daily END,bank=CASE WHEN premium_until<=$2 THEN 0 ELSE bank END,cycle_at=CASE WHEN premium_until<=$2 AND cycle_at>0 THEN $2 ELSE cycle_at END,premium_until=GREATEST(premium_until,$2)+$3 WHERE id=$1").bind(uid).bind(now()).bind(days*DAY).execute(&mut **tx).await.map_err(db_err)?;Ok(())
+}
 #[derive(Deserialize)] struct AdminAction { id:String, action:String, amount:Option<i64>, message:Option<String> }
 async fn admin_action(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<AdminAction>)->Result<Json<Value>>{
  csrf(&p,&h)?;let actor=require_admin(&p,&h).await?;
@@ -801,7 +807,7 @@ async fn admin_action(State(p):State<Arc<Platform>>,h:HeaderMap,Json(b):Json<Adm
   "credits"=>{let n=b.amount.filter(|n|(1..=100000).contains(n)).ok_or_else(||bad("Invalid credit amount"))?;
    sqlx::query("INSERT INTO vertice_v2.bonus(id,user_id,balance,expires_at,kind) VALUES($1,$2,$3,$4,'admin')").bind(id()).bind(&b.id).bind(n).bind(now()+30*DAY).execute(&mut *tx).await.map_err(db_err)?;},
   "premium"=>{let n=b.amount.filter(|n|(1..=365).contains(n)).ok_or_else(||bad("Invalid duration"))?;
-   sqlx::query("UPDATE vertice_v2.users SET daily=CASE WHEN premium_until<=$2 THEN 10000 ELSE daily END,bank=CASE WHEN premium_until<=$2 THEN 0 ELSE bank END,cycle_at=CASE WHEN premium_until<=$2 AND cycle_at>0 THEN $2 ELSE cycle_at END,premium_until=GREATEST(premium_until,$2)+$3 WHERE id=$1").bind(&b.id).bind(now()).bind(n*DAY).execute(&mut *tx).await.map_err(db_err)?;},
+   grant_premium(&mut tx,&b.id,n).await?;},
   "revoke_sessions"=>{if actor==b.id{return Err(bad("Cannot revoke your current session"))}
    sqlx::query("DELETE FROM vertice_v2.sessions WHERE user_id=$1").bind(&b.id).execute(&mut *tx).await.map_err(db_err)?;},
   "notify"=>{let msg=b.message.as_deref().map(str::trim).filter(|s|!s.is_empty()&&s.len()<=500).ok_or_else(||bad("Invalid message"))?;
@@ -954,7 +960,10 @@ pub fn router(p:Arc<Platform>)->Router<Arc<AppState>>{
  let test_post=p.clone();
  let mut pages=Router::new();
  for route in ["/","/home","/docs","/apis","/models","/pricing","/status","/changelog","/terms","/privacy","/login","/register","/forgot-password","/reset-password","/verify-email","/dashboard","/playground","/dashboard/{*page}","/admin","/admin/{*page}"]{pages=pages.route(route,get(page));}
- pages=pages.route("/v2/font.css",get(font_css)).route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/opencode.json",get(opencode)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/password",post(change_password)).route("/account/admin/mail/status",get(mail_status)).route("/account/admin/mail/test",post(mail_test)).route("/account/admin/mail/connect",post(mail_connect)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/usage",get(usage)).route("/account/holiday",get(holiday)).route("/account/holiday/{day}",post(holiday_claim)).route("/account/owner/activate",post(activate_owner)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/cancel-subscription",post(cancel_subscription)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/insights",get(admin_insights)).route("/account/admin/actions",post(admin_action)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook));
+ pages=pages.route("/v2/font.css",get(font_css)).route("/v2/app.css",get(css)).route("/v2/app.js",get(js)).route("/opencode.json",get(opencode)).route("/catalog",get(catalog)).route("/catalog/status",get(status)).route("/account/register",post(register)).route("/account/login",post(login)).route("/account/logout",post(logout)).route("/account/password",post(change_password)).route("/account/admin/mail/status",get(mail_status)).route("/account/admin/mail/test",post(mail_test)).route("/account/admin/mail/connect",post(mail_connect)).route("/account/forgot",post(forgot)).route("/account/request-verification",post(request_verify)).route("/account/confirm-email",post(confirm_email)).route("/account/google",get(google_start)).route("/account/google/callback",get(google_callback)).route("/account/me",get(me)).route("/account/usage",get(usage)).route("/account/holiday",get(holiday)).route("/account/holiday/{day}",post(holiday_claim)).route("/account/owner/activate",post(activate_owner)).route("/account/keys",get(keys).post(create_key)).route("/account/keys/{key}",delete(revoke_key)).route("/account/notifications",get(notices)).route("/account/subscribe",post(subscribe)).route("/account/cancel-subscription",post(cancel_subscription)).route("/account/admin",get(admin)).route("/account/admin/users",get(admin_users).post(admin_user)).route("/account/admin/insights",get(admin_insights)).route("/account/admin/actions",post(admin_action)).route("/account/admin/endpoints",post(admin_endpoint)).route("/webhooks/paypal",post(paypal_webhook))
+  .route("/v2/share-es.png",get(promo::art_es)).route("/v2/share-en.png",get(promo::art_en))
+  .route("/account/free-premium",get(promo::mine).post(promo::submit).layer(axum::extract::DefaultBodyLimit::max(promo::MAX_BODY)))
+  .route("/account/admin/free-premium",get(promo::list).post(promo::review)).route("/account/admin/free-premium/{id}/image",get(promo::image));
  api.merge(pages.with_state::<Arc<AppState>>(p))
  .route("/account/admin/providers",get(move |State(state):State<Arc<AppState>>,h:HeaderMap|{let p=admin_platform.clone();async move{admin_providers(&p,&state,&h).await}}))
  .route("/models/test",get(move |State(state):State<Arc<AppState>>,h:HeaderMap|{let p=test_get.clone();async move{model_test_access(p,state,h,false).await}})

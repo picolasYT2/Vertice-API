@@ -376,3 +376,21 @@ body.workspace-shell .sidebar{display:flex;position:sticky;top:0;height:100dvh;m
 .top-model strong{display:block;font-size:20px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .usage-model{display:inline-flex;align-items:center;gap:9px}
 @media(max-width:600px){.chart-bars{gap:4px;padding-inline:0}.chart-top-model span:last-child{font-size:9px}.activity-panel{padding:16px}}
+
+/* Free Premium: notice, suggested post and owner review */
+.share-notice{display:flex;align-items:center;gap:16px;border-color:color-mix(in srgb,var(--accent) 35%,var(--line))}
+.plan-grid+.share-notice{margin-top:14px}
+.share-notice>div{flex:1;min-width:0}.share-notice h3{margin:0 0 4px;font-size:16px}.share-notice p{margin:0;color:var(--muted)}
+.share-notice .tile-icon{flex:none}.share-notice .btn{flex:none}
+.share-steps{margin:0;padding-left:20px;display:grid;gap:8px}
+.share-post{display:grid;grid-template-columns:minmax(0,280px) minmax(0,1fr);gap:22px;align-items:start}
+.share-post img{width:100%;height:auto;border-radius:12px;border:1px solid var(--line);display:block}
+.share-post textarea{font-family:inherit;font-size:14px;resize:vertical}
+.share-preview{max-width:220px;max-height:280px;border-radius:10px;border:1px solid var(--line);object-fit:contain}
+.share-row{display:flex;justify-content:space-between;align-items:start;gap:14px;padding:12px 0;border-bottom:1px solid var(--line)}
+.share-row:last-child{border:0}.share-row>div{min-width:0}.share-row a,.request-link{overflow-wrap:anywhere;color:var(--blue);text-decoration:underline}.share-row p{margin:4px 0}
+.request-item{display:grid;grid-template-columns:150px minmax(0,1fr);gap:18px;padding:16px 0;border-bottom:1px solid var(--line);align-items:start}
+.request-item img{width:150px;height:190px;object-fit:cover;object-position:top;border-radius:10px;border:1px solid var(--line);display:block}
+.request-item strong{overflow-wrap:anywhere}.request-item p{margin:6px 0 0}
+.request-form{display:grid;grid-template-columns:90px minmax(0,1fr);gap:12px;align-items:end}.request-form .actions{grid-column:1/-1}
+@media(max-width:650px){.share-notice{flex-wrap:wrap}.share-notice>div{flex-basis:calc(100% - 60px)}.share-notice .btn{width:100%}.share-post,.request-item{grid-template-columns:minmax(0,1fr)}.share-post img{max-width:280px;margin:0 auto}}

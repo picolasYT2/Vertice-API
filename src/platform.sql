@@ -99,3 +99,16 @@ CREATE TABLE IF NOT EXISTS vertice_v2.mail_credentials (
  id integer PRIMARY KEY CHECK (id=1), sender text NOT NULL,
  encrypted_refresh text NOT NULL, updated_at bigint NOT NULL
 );
+
+-- Free Premium requests: proof of a public post promoting the API, reviewed by the owner.
+-- Screenshots are cleared 30 days after review; see the platform worker.
+CREATE TABLE IF NOT EXISTS vertice_v2.promo_requests (
+ id text PRIMARY KEY, user_id text NOT NULL REFERENCES vertice_v2.users(id) ON DELETE CASCADE,
+ url text NOT NULL, image bytea, mime text NOT NULL,
+ status text NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+ days bigint NOT NULL DEFAULT 0, note text NOT NULL DEFAULT '',
+ created_at bigint NOT NULL, reviewed_at bigint NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS promo_requests_recent ON vertice_v2.promo_requests(status,created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS promo_one_pending ON vertice_v2.promo_requests(user_id) WHERE status='pending';
+CREATE UNIQUE INDEX IF NOT EXISTS promo_unique_post ON vertice_v2.promo_requests(url) WHERE status<>'rejected';
